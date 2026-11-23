@@ -17,38 +17,6 @@
 #include "GroupTrajectories.hpp"
 
 
-/**
- * Struct to store noise instructions for an instruction
- */
-struct NoiseInstruction{
-    const KrausChannel* channel = nullptr;
-    std::array<complex128, 16> gate{}; 
-};
-
-/**
- * Function to look up the gate function of each instruction once, before execution
- * 
- * Inputs:
- *      instruction_list : const std::vector<ItemEntry>&
- *          Reference to the list of instructions that are required to build the quantum circuit.
- * 
- * Returns:
- *      std::vector<GateFunction>
- *          Function that applies the gate for instruction g at position p
- */
-static std::vector<GateFunction> resolve_gate_functions(const std::vector<ItemEntry>& instruction_list){
-    const auto gate_map = gate_function_mapper();
-    std::vector<GateFunction> gate_functions;
-    gate_functions.reserve(instruction_list.size());
-    for (const ItemEntry& instruction : instruction_list){
-        const auto gate = gate_map.find(instruction.gate_name);
-        if (gate == gate_map.end()){
-            throw std::invalid_argument("Unsupported Gate: " + instruction.gate_name);
-        }
-        gate_functions.push_back(gate->second);
-    }
-    return gate_functions;
-}
 
 /**
  * Function that inplace evolves the state of a quantum circuit using the pure statevector simulation
@@ -92,34 +60,6 @@ void pure_state_solver(const std::vector<ItemEntry>& instruction_list, const std
     }
 }
 
-/**
- * Functio that computes the matrix for a gate on the target qubit(s) by applying the gate function to basis states
- * 
- * Inputs:
- *      gate_function : const GateFunction
- *          Function to apply the gate
- *      instruction : const ItemEntry&
- *          Reference to the instruction
- *      num_targets : const std::size_t
- *          Number of target qubits
- *      U : complex128*
- *          Pointer to the gate unitary
- * 
- * Returns:
- *      None
- */
-static void get_gate_matrix(const GateFunction gate_function, const ItemEntry& instruction, const std::size_t num_targets, complex128* __restrict__ U){
-    const std::size_t dim = std::size_t{1} << num_targets;
-    complex128 column_vector[4];
-    for (std::size_t c = 0; c < dim; ++c){
-        std::fill(column_vector, column_vector + dim, complex128(0.0, 0.0));
-        column_vector[c] = complex128(1.0, 0.0);
-        gate_function(column_vector, 0, num_targets - 1, num_targets, instruction.params, instruction.unitary_matrix, instruction.qubits, 1);
-        for (std::size_t r = 0; r < dim; ++r){
-            U[r * dim + c] = column_vector[r];
-        }
-    }
-}
 
 /**
  * Function that computes the fully evolved statevector for a single trajectory of the Monte-Carlo Wavefunction method
@@ -186,47 +126,10 @@ std::vector<complex128> single_trajectory(const std::vector<ItemEntry>& instruct
  *      None
  */
 void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_list, complex128* __restrict__ state, const std::vector<noise_map>& single_qubit_instructions, const noise_map2q& two_qubit_instructions, const std::size_t num_qubits, cuint num_trajectories, cuint thread_count){
-    const std::vector<GateFunction> gate_functions = resolve_gate_functions(instruction_list);
-    std::unordered_map<const std::vector<matrix>*, std::size_t> channel_index;
-    std::vector<std::size_t> instruction_channel(instruction_list.size(), 0);
-    std::vector<KrausChannel> channels(1);
-    for (std::size_t g = 0; g < instruction_list.size(); ++g){
-        const ItemEntry& instruction = instruction_list[g];
-        if (instruction.gate_name == "unitary"){
-            continue;
-        }
-        const std::vector<matrix>* operators = &get_matrix_list_for_instruction(instruction.gate_name, single_qubit_instructions, two_qubit_instructions, instruction.qubits[0], second_qubit(instruction.qubits));
-        const auto found_index_in_channel = channel_index.find(operators);
-        if (found_index_in_channel != channel_index.end()){
-            instruction_channel[g] = found_index_in_channel -> second;
-        }
-        else {
-            channel_index.emplace(operators, channels.size());
-            instruction_channel[g] = channels.size();
-            channels.push_back(build_channel(*operators));
-        }
-    }
-    std::vector<NoiseInstruction> noise_instructions(instruction_list.size());
-    for (std::size_t g = 0; g < instruction_list.size(); ++g){
-        noise_instructions[g].channel = &channels[instruction_channel[g]];
-        if (noise_instructions[g].channel -> num_targets > 0){
-            get_gate_matrix(gate_functions[g], instruction_list[g], noise_instructions[g].channel->num_targets, noise_instructions[g].gate.data());
-        }
-    }
-    // double averaging_factor = 1.0 / static_cast<double>(num_trajectories);
-    // #pragma omp parallel for schedule(dynamic) num_threads(thread_count)
-    // for (unsigned int t = 0; t < num_trajectories; ++t){
-    //     cuint seed = static_cast<cuint>(42 + t);
-    //     std::vector<complex128> trajectory_state = single_trajectory(instruction_list, gate_functions, noise_instructions, num_qubits, seed);
-    //     #pragma omp critical
-    //     {
-    //         for (std::size_t i = 0; i < (std::size_t{1} << num_qubits); i++){
-    //             state[i] += trajectory_state[i] * averaging_factor;
-    //         }
-    //     }
-    // }
-    const unsigned group_size  = auto_group_size(num_qubits, thread_count);
-    monte_carlo_wavefunction_grouped(instruction_list, gate_functions, noise_instructions, state, num_qubits, num_trajectories, thread_count, group_size);
+    NoisePlan plan;
+    build_noise_plan(instruction_list, single_qubit_instructions, two_qubit_instructions, plan);
+    const unsigned group_size = fit_group_size(auto_group_size(num_qubits, thread_count), thread_count, num_trajectories);
+    monte_carlo_wavefunction_grouped(instruction_list, plan.gate_functions, plan.noise_instructions, state, num_qubits, num_trajectories, thread_count, group_size);
 }
 
 /**

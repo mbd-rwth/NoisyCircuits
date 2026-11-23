@@ -2,23 +2,34 @@
 #pragma once
 #include "TypeDefs.hpp"
 #include "NoiseApplication.hpp"
+#include "NoiseParser.hpp"
+#include "QuantumGates.hpp"
+#include "CacheBlocker.hpp"
+#include "FunctionMapper.hpp"
 #include <atomic>
 #include <memory>
 #include <thread>
-#if defined(__x86_64__) || defined(__i386__)
+#include <cstdint>
+#include <cstdio>
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
 #define NC_CPU_RELAX() _mm_pause()
 #else
 #define NC_CPU_RELAX() ((void)0)
 #endif
-#include <cstdio>
+#if defined(__linux__)
 #include <unistd.h>
+#endif
 
 
-struct alignas(64) GroupBarrier{
+// Padding instead of alignas(64): new[] of an over-aligned type needs C++17 aligned allocation, which Apple Clang
+// rejects when the deployment target is older than macOS 10.13 (common for Python builds on Intel Macs).
+struct GroupBarrier{
     std::atomic<unsigned> counter{0};
-    alignas(64) std::atomic<unsigned> generate{0};
-    alignas(64) unsigned size = 1;
+    char pad_counter[64];
+    std::atomic<unsigned> generate{0};
+    char pad_generate[64];
+    unsigned size = 1;
     void wait(){
         if (size == 1){
             return;
@@ -75,7 +86,7 @@ static inline void partial_rho(const complex128* __restrict__ s, const std::size
         out[3] = ri;
         return;
     }
-    const std::size_t low = std::min(s1, s2), high = std::max(s1, s2), s12 = s1 + s2;
+    const std::size_t low = std::min(s1, s2), high = std::max(s1, s2);
     double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
     double r01_r = 0.0, r01_i = 0.0, r02_r = 0.0, r02_i = 0.0, r03_r = 0.0, r03_i = 0.0;
     double r12_r = 0.0, r12_i = 0.0, r13_r = 0.0, r13_i = 0.0, r23_r = 0.0, r23_i = 0.0;
@@ -240,6 +251,12 @@ static inline unsigned read_count_from_list(const char* path){
 }
 
 static inline unsigned auto_group_size(const std::size_t num_qubits, const unsigned thread_count){
+#if !defined(__linux__)
+    // Cache and NUMA detection below uses glibc sysconf and Linux sysfs. Elsewhere (macOS, Windows): one thread per trajectory.
+    (void)num_qubits;
+    (void)thread_count;
+    return 1;
+#else
     const long l3_bytes = sysconf(_SC_LEVEL3_CACHE_SIZE);
     const unsigned l3_cpus = read_count_from_list("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list");
     unsigned domain_cores = read_count_from_list("/sys/devices/system/node/node0/cpulist");
@@ -258,10 +275,157 @@ static inline unsigned auto_group_size(const std::size_t num_qubits, const unsig
         }
     }
     return domain_cores;
+#endif
 }
 
-template<typename NoiseInstructionT>
-static void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstructionT>& noise_instructions, complex128* __restrict__ state, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned thread_count, unsigned group_size){
+/**
+ * Struct to store noise instructions for an instruction
+ */
+struct NoiseInstruction{
+    const KrausChannel* channel = nullptr;
+    std::array<complex128, 16> gate{}; 
+};
+
+/**
+ * Function to look up the gate function of each instruction once, before execution
+ * 
+ * Inputs:
+ *      instruction_list : const std::vector<ItemEntry>&
+ *          Reference to the list of instructions that are required to build the quantum circuit.
+ * 
+ * Returns:
+ *      std::vector<GateFunction>
+ *          Function that applies the gate for instruction g at position p
+ */
+static inline std::vector<GateFunction> resolve_gate_functions(const std::vector<ItemEntry>& instruction_list){
+    const auto gate_map = gate_function_mapper();
+    std::vector<GateFunction> gate_functions;
+    gate_functions.reserve(instruction_list.size());
+    for (const ItemEntry& instruction : instruction_list){
+        const auto gate = gate_map.find(instruction.gate_name);
+        if (gate == gate_map.end()){
+            throw std::invalid_argument("Unsupported Gate: " + instruction.gate_name);
+        }
+        gate_functions.push_back(gate->second);
+    }
+    return gate_functions;
+}
+
+/**
+ * Functio that computes the matrix for a gate on the target qubit(s) by applying the gate function to basis states
+ * 
+ * Inputs:
+ *      gate_function : const GateFunction
+ *          Function to apply the gate
+ *      instruction : const ItemEntry&
+ *          Reference to the instruction
+ *      num_targets : const std::size_t
+ *          Number of target qubits
+ *      U : complex128*
+ *          Pointer to the gate unitary
+ * 
+ * Returns:
+ *      None
+ */
+static inline void get_gate_matrix(const GateFunction gate_function, const ItemEntry& instruction, const std::size_t num_targets, complex128* __restrict__ U){
+    const std::size_t dim = std::size_t{1} << num_targets;
+    complex128 column_vector[4];
+    for (std::size_t c = 0; c < dim; ++c){
+        std::fill(column_vector, column_vector + dim, complex128(0.0, 0.0));
+        column_vector[c] = complex128(1.0, 0.0);
+        gate_function(column_vector, 0, num_targets - 1, num_targets, instruction.params, instruction.unitary_matrix, instruction.qubits, 1);
+        for (std::size_t r = 0; r < dim; ++r){
+            U[r * dim + c] = column_vector[r];
+        }
+    }
+}
+
+/**
+ * Everything the trajectory loop needs besides the instructions: gate function, Kraus channel and gate matrix per instruction.
+ * noise_instructions point into channels, so a plan must not be copied or have channels modified after build_noise_plan.
+ */
+struct NoisePlan{
+    std::vector<GateFunction> gate_functions;
+    std::vector<KrausChannel> channels;
+    std::vector<NoiseInstruction> noise_instructions;
+};
+
+/**
+ * Function that resolves the gate functions, builds one Kraus channel per distinct Kraus set and the gate matrix of every noisy instruction
+ *
+ * Inputs:
+ *      instruction_list : const std::vector<ItemEntry>&
+ *          Reference to the instructions of the circuit
+ *      single_qubit_instructions : const std::vector<noise_map>&
+ *          Reference to the single qubit noise instructions
+ *      two_qubit_instructions : const noise_map2q&
+ *          Reference to the two qubit noise instructions
+ *      plan : NoisePlan&
+ *          Output plan
+ *
+ * Returns:
+ *      None
+ */
+static inline void build_noise_plan(const std::vector<ItemEntry>& instruction_list, const std::vector<noise_map>& single_qubit_instructions, const noise_map2q& two_qubit_instructions, NoisePlan& plan){
+    plan.gate_functions = resolve_gate_functions(instruction_list);
+    std::unordered_map<const std::vector<matrix>*, std::size_t> channel_index;
+    std::vector<std::size_t> instruction_channel(instruction_list.size(), 0);
+    plan.channels.assign(1, KrausChannel{});
+    for (std::size_t g = 0; g < instruction_list.size(); ++g){
+        const ItemEntry& instruction = instruction_list[g];
+        if (instruction.gate_name == "unitary"){
+            continue;
+        }
+        const std::vector<matrix>* operators = &get_matrix_list_for_instruction(instruction.gate_name, single_qubit_instructions, two_qubit_instructions, instruction.qubits[0], second_qubit(instruction.qubits));
+        const auto found_index_in_channel = channel_index.find(operators);
+        if (found_index_in_channel != channel_index.end()){
+            instruction_channel[g] = found_index_in_channel -> second;
+        }
+        else {
+            channel_index.emplace(operators, plan.channels.size());
+            instruction_channel[g] = plan.channels.size();
+            plan.channels.push_back(build_channel(*operators));
+        }
+    }
+    plan.noise_instructions.assign(instruction_list.size(), NoiseInstruction{});
+    for (std::size_t g = 0; g < instruction_list.size(); ++g){
+        plan.noise_instructions[g].channel = &plan.channels[instruction_channel[g]];
+        if (plan.noise_instructions[g].channel -> num_targets > 0){
+            get_gate_matrix(plan.gate_functions[g], instruction_list[g], plan.noise_instructions[g].channel -> num_targets, plan.noise_instructions[g].gate.data());
+        }
+    }
+}
+
+/**
+ * Function that raises the group size when there are fewer trajectories than groups (whole groups would idle otherwise)
+ *
+ * Inputs:
+ *      group_size : unsigned
+ *          Group size from auto_group_size
+ *      thread_count : const unsigned
+ *          Total number of threads
+ *      num_trajectories : const unsigned
+ *          Number of trajectories to run with these threads
+ *
+ * Returns:
+ *      unsigned
+ *          Group size so that the number of groups does not exceed the number of trajectories (a divisor of thread_count when raised)
+ */
+static inline unsigned fit_group_size(unsigned group_size, const unsigned thread_count, const unsigned num_trajectories){
+    group_size = std::max(1u, std::min(group_size, thread_count));
+    const unsigned trajectories = std::max(1u, num_trajectories);
+    if (thread_count / group_size <= trajectories){
+        return group_size;
+    }
+    group_size = (thread_count + trajectories - 1) / trajectories;
+    while (thread_count % group_size != 0){
+        ++group_size;
+    }
+    return group_size;
+}
+
+template<typename Sink>
+static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned seed_offset, const unsigned thread_count, unsigned group_size, Sink sink){
     const std::size_t dim = std::size_t{1} << num_qubits;
     group_size = std::max(1u, std::min(group_size, thread_count));
     const unsigned num_groups = thread_count / group_size;
@@ -274,7 +438,6 @@ static void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instr
     double* partials = reinterpret_cast<double*>((reinterpret_cast<std::uintptr_t>(partial_storage.get()) + 63) & ~std::uintptr_t{63});
     std::vector<std::vector<complex128>> states(num_groups);
     std::vector<std::vector<double>> accumulators(num_groups);
-    const double averaging_factor = 1.0 / static_cast<double>(num_trajectories);
     #pragma omp parallel num_threads(thread_count)
     {
         const unsigned tid = omp_get_thread_num();
@@ -293,7 +456,7 @@ static void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instr
             double* my_partial = group_partials + std::size_t{r} * SLOT;
             const std::size_t lo = dim * r / group_size, hi = dim * (r + 1) / group_size;
             for (unsigned t = g; t < num_trajectories; t += num_groups){
-                std::mt19937_64 engine(static_cast<unsigned int>(42 + t));
+                std::mt19937_64 engine(static_cast<unsigned int>(42 + seed_offset + t));
                 std::fill(s + lo, s + hi, complex128(0.0, 0.0));
                 if (lo == 0){
                     s[0] = complex128(1.0, 0.0);
@@ -345,7 +508,17 @@ static void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instr
             for (unsigned g2 = 0; g2 < num_groups; ++g2){
                 sum += accumulators[g2][i];
             }
-            state[i] += complex128(sum * averaging_factor, 0.0);
+            sink(i, sum);
         }
     }
+}
+
+/**
+ * Shared memory MCWF: all trajectories in this process, averaged into the statevector array (seeds 42 + t)
+ */
+static inline void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, complex128* __restrict__ state, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned thread_count, const unsigned group_size){
+    const double averaging_factor = 1.0 / static_cast<double>(num_trajectories);
+    run_grouped_trajectories(instruction_list, gate_functions, noise_instructions, num_qubits, num_trajectories, 0u, thread_count, group_size, [state, averaging_factor](const std::size_t i, const double sum){
+        state[i] += complex128(sum * averaging_factor, 0.0);
+    });
 }
