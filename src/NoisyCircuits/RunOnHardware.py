@@ -8,20 +8,20 @@ This module contains the `RunOnHardware` class which allows users to run quantum
 Example usage:
     >>> from NoisyCircuits.RunOnHardware import RunOnHardware
     >>> from NoisyCircuits.QuantumCircuit import QuantumCircuit
-    >>> circuit = QuantumCircuit(num_qubits=2, noise_model=noise_model, num_cores=2, num_trajectories=100)
+    >>> circuit = QuantumCircuit(num_qubits=2, noise_model=noise_model) # noise model of the same device (here a Heron QPU)
     >>> circuit.H(qubit=0)
     >>> circuit.CX(control=0, target=1)
     >>> runner = RunOnHardware(token=your_token, backend="ibm_fez", shots=1024)
     >>> runner.create_circuits(circuit=circuit, measure_qubits=[0, 1])
     >>> runner.setup_circuits()
     >>> job_id = runner.run()
-    >>> status = runner.status(job_id=job_id)
+    Job ID: ...
+    >>> runner.status(job_id=job_id)
     'DONE'
-    >>> results = runner.get_results(job_id=job_id)
-    >>> circuit.execute(qubits=[0, 1])
-    [0.40313749, 0.09695667, 0.09692287, 0.40298296]
-    >>> print(results)
-    [0.40813749, 0.09195667, 0.10892288, 0.39098296]
+    >>> results = runner.get_results(job_id=job_id) # one array per circuit
+    >>> simulated = circuit.execute(qubits=[0, 1], num_trajectories=100, num_cores=2)
+    >>> results[0] # measured distribution of the first circuit (values vary between runs)
+    array([0.48632812, 0.01953125, 0.02734375, 0.46679688])
 
 It should be noted that the IBM Quantum backends have a maximum limit of 10,000,000 circuit executions per job submission. Users should ensure that the product of the number of circuits and shots does not exceed this limit to avoid job submission errors.
 """
@@ -89,14 +89,14 @@ class RunOnHardware:
                        circuit:NoisyCircuitsQuantumCircuit=None,
                        measure_qubits:list[int]=None)->None:
         """
-        Method that generates the fully decomposed circuit list in qiskit for IBM Hardware execution.
+        Method that converts the fully decomposed circuit into a qiskit circuit for IBM Hardware execution and adds it to the circuit list. The circuit's qubit layout (``circuit.qubit_layout``) is stored as well and used as the initial layout in setup_circuits(), so the circuit runs on the same physical qubits as the noise model. Can be called several times to collect several circuits for one job.
 
         Parameters
         -----------
-        circuit : NoisyCircuit.QuantumCircuit.QuantumCircuit
+        circuit : NoisyCircuits.QuantumCircuit.QuantumCircuit
             The quantum circuit to add in qiskit version.
         measure_qubits : list[int]
-            The list of qubits to measure.
+            The list of logical qubits to measure. Classical bit i holds the result of measure_qubits[i].
         
         Raises
         ------
@@ -108,7 +108,7 @@ class RunOnHardware:
             - When the circuit is not provided.
             - When the circuit is empty.
             - When the measure_qubits contain invalid qubit indices.
-            - When the circuit contains gates that are not in the backend's basis gates.
+            - When the circuit contains a gate that cannot be converted (only x, sx, rz, rx, ecr, cz and rzz are supported, e.g. "unitary" is not).
         """
         if circuit is None:
             raise ValueError("Please provide a QuantumCircuit object.")
@@ -145,7 +145,7 @@ class RunOnHardware:
     
     def setup_circuits(self)->None:
         """
-        Method that generates the PUB for the circuit list for execution on the IBM Hardware.
+        Method that transpiles every circuit in the circuit list to an ISA circuit of the backend (preset pass manager with optimization_level 0 and the stored qubit layout as initial_layout). The PUBs are formed from these circuits in run(). Replaces the previously transpiled circuits.
         """
         self.isa_circuits = []
         for circuit, layout in zip(self.circuit_list, self.qubit_list_per_circuit):
@@ -158,14 +158,14 @@ class RunOnHardware:
 
     def reset_circuits(self)->None:
         """
-        Method that removes any previous circuits stored in the object.
+        Method that clears the circuits and qubit layouts collected by create_circuits(). Call setup_circuits() again after adding new circuits.
         """
         self.circuit_list = []
         self.qubit_list_per_circuit = []
     
     def run(self)->str:
         """
-        Method that submits the generated PUB for execution on the IBM Hardware.
+        Method that submits the transpiled circuits of setup_circuits() as one batch of PUBs to the IBM Hardware (SamplerV2 with the given number of shots). Prints and stores the job id.
 
         Returns
         -------
@@ -175,7 +175,9 @@ class RunOnHardware:
         Raises
         ------
         ValueError: 
-            When the maximum circuit execution limit of 10,000,000 is exceeded.
+            When the maximum circuit execution limit of 10,000,000 (number of circuits times shots) is exceeded.
+        AttributeError:
+            When setup_circuits() has not been called.
         """
         sampler = Sampler(mode=self.service.backend(self.backend))
         if len(self.isa_circuits) * self.shots > 10_000_000:
@@ -193,7 +195,7 @@ class RunOnHardware:
         Parameters
         -----------
         job_id : str, optional
-            The Job Id for the submitted batch of PUBs. If not provided, uses the last submitted job_id provided the class object is not destroyed.
+            The Job Id for the submitted batch of PUBs. If not provided, the job id stored in the object is used (set by run() or by the last job_id passed to status(), cancel() or get_results()). A given job_id replaces the stored one.
 
         Returns
         -------
@@ -205,7 +207,7 @@ class RunOnHardware:
         TypeError
             When the job_id is not of the expected type -> str.
         ValueError
-            When the job_id is not provided and the class object is destroyed.
+            When job_id is not provided and no job id is stored in the object (no job was submitted with run() and no job_id was passed before).
         """
         if job_id is not None:
             if not isinstance(job_id, str):
@@ -224,14 +226,18 @@ class RunOnHardware:
         Parameters
         ----------
         job_id : str, optional
-            The Job Id for the submitted batch of PUBs. If not provided, uses the last submitted job_id provided the class object is not destroyed.
+            The Job Id for the submitted batch of PUBs. If not provided, the job id stored in the object is used (set by run() or by the last job_id passed to status(), cancel() or get_results()). A given job_id replaces the stored one.
 
         Raises
         ------
         TypeError
             When the job_id is not of the expected type -> str.
         ValueError
-            When the job_id is not provided and the class object is destroyed.
+            When job_id is not provided and no job id is stored in the object (no job was submitted with run() and no job_id was passed before).
+
+        Notes
+        -----
+        Exceptions raised while cancelling the job are caught and printed, not raised.
         """
         if job_id is not None:
             if not isinstance(job_id, str):
@@ -254,19 +260,19 @@ class RunOnHardware:
         Parameters
         -----------
         job_id : str, optional
-            The Job Id for the submitted batch of PUBs. If not provided, uses the last submitted job_id provided the class object is not destroyed.
+            The Job Id for the submitted batch of PUBs. If not provided, the job id stored in the object is used (set by run() or by the last job_id passed to status(), cancel() or get_results()). A given job_id replaces the stored one.
         
         Returns
         -------
         list[np.ndarray]
-            The results of the submitted job. The list contains probabilities of the quantum circuit and the ordering is as inputted into the PUBs.
+            One probability array per circuit, in the order the circuits were added. Each array has length 2**len(measure_qubits), holds the counts divided by the number of shots and is big-endian in the given order of measure_qubits (measure_qubits[0] is the most significant bit; unlike the simulators, the qubits are not sorted).
         
         Raises
         ------
         TypeError
             When the job_id is not of the expected type -> str.
         ValueError
-            When the job_id is not provided and the class object is destroyed.
+            When job_id is not provided and no job id is stored in the object (no job was submitted with run() and no job_id was passed before).
         """
         if job_id is not None:
             if not isinstance(job_id, str):

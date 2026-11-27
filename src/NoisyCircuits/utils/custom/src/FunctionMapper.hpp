@@ -5,23 +5,24 @@
  */
 
 /**
- * This header file provides code to generate maps between the gate name and it's functions.
-*/
+ * This header file provides the map from a gate name to the function that applies the gate to a statevector.
+ */
 
 #pragma once
 #include "TypeDefs.hpp"
 #include "QuantumGates.hpp"
 #include "NoiseApplication.hpp"
 
-/*
+/**
  * Function that maps the gate name to the function that applies the gate to the state
  * 
  * Inputs:
  *      None
  * 
  * Returns:
- *      std::unordered_map<std::string, void(*)(complex128* __restrict__, const std::size_t, const std::size_t, const std::size_t, const double, const matrix&, const std::vector<std::size_t>&, const unsigned int)
- *          Map whose key is the name of the gate as a string and the return is the function call to apply the gate.
+ *      std::unordered_map<std::string, void(*)(complex128* __restrict__, const std::size_t, const std::size_t, const std::size_t, const double, const matrix&, const std::vector<std::size_t>&, cuint)>
+ *          Map from the gate name ("x", "sx", "rz", "rx", "cz", "ecr", "rzz", "unitary", "h", "cx", "ry", "p", "swap") to the gate function
+ *          of QuantumGates.hpp (the function pointer type is GateFunction in CacheBlocker.hpp)
  */
 static inline std::unordered_map<std::string, void(*)(complex128* __restrict__, const std::size_t, const std::size_t, const std::size_t, const double, const matrix&, const std::vector<std::size_t>&, cuint)> gate_function_mapper(){
     std::unordered_map<std::string, void(*)(complex128* __restrict__, const std::size_t, const std::size_t, const std::size_t, const double, const matrix&, const std::vector<std::size_t>&, cuint)> gate_map;

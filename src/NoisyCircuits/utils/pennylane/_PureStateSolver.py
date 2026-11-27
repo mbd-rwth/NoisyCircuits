@@ -3,19 +3,24 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module provides the ability for the QuantumCircuit module to perform a pure statevector simulation for a specific quantum circuit using pennylane as a quantum circuit simulation backend. Alternatively, the user can opt to use just this method to perform a pure statevector simulation using a custom instruction set as long as the gates applied belong to the set of gates pre-defined by the QPU basis gates from the IBM Eagle/Heron QPU architectures. It is recommended to run all simulations via the QuantumCircuit module in order to allow for the correct decomposition of quantum gates according to the QPU's basis gates.
+This module provides the ability for the QuantumCircuit module to perform a pure statevector simulation for a specific quantum circuit using pennylane (the lightning.qubit device) as a quantum circuit simulation backend. Alternatively, the user can opt to use just this method to perform a pure statevector simulation using a custom instruction set as long as the gates applied belong to the set of gates pre-defined by the QPU basis gates from the IBM Eagle/Heron QPU architectures. It is recommended to run all simulations via the QuantumCircuit module in order to allow for the correct decomposition of quantum gates according to the QPU's basis gates.
+
+Each instruction is a list ``[gate_name, qubits, parameter]``. Single-qubit gates repeat the qubit (``["rx", [0, 0], np.pi]``), two-qubit gates list control and target (``["cz", [0, 1], 0]``), and the parameter is the rotation angle in radians or 0 for gates without a parameter. For ``"unitary"`` entries the parameter is the matrix and the first listed qubit is the most significant bit of the matrix.
+
+Unlike the custom, qiskit and qulacs backends, the output is in big-endian order: qubit 0 is the most significant bit of the state index.
 
 Example:
     >>> import numpy as np
-    >>> from NoisyCircuits.utils.PureStateSolver import PureStateSolver
-    >>> instruction_list = []
-    >>> instruction_list.append(["rx", [0], np.pi])
-    >>> instruction_list.append(["ecr", [0, 1], None])
-    >>> solver = PureStateSolver(num_qubits=2, instruction_list=instruction_list, num_cores=1)
-    >>> solver.solve(qubits=[0,1])
-    [0.5, 0.5, 0.0, 0.0]
+    >>> from NoisyCircuits.utils.pennylane import PureStateSolver
+    >>> instruction_list = [["rx", [0, 0], np.pi], ["cz", [0, 1], 0]]
+    >>> solver = PureStateSolver(num_qubits=2, instruction_list=instruction_list, num_cores=1, return_statevector=False)
+    >>> np.round(solver.solve(), 6)
+    array([0., 0., 1., 0.])
+    >>> solver.return_statevector = True
+    >>> np.round(solver.solve(), 6)
+    array([ 0.+0.j,  0.+0.j,  0.-1.j, -0.-0.j])
 
-This module contains only one class `PureStateSolver` which has only one callable function `solve(qubits)` whose arguements are the qubits that are to be measured.
+This module contains only one class `PureStateSolver` which has only one callable function `solve()`, which takes no arguments.
 """
 import pennylane as qml
 from pennylane import numpy as np
@@ -34,17 +39,19 @@ class PureStateSolver:
         """
         Initializes the PureStateSolver.
 
-        Parameters:
-        -----------
+        Parameters
+        ----------
         num_qubits : int
             The number of qubits in the circuit.
         instruction_list : list
             The list of instructions to be applied.
-        num_cores : int, optional
-            The number of CPU cores to use for parallel processing (default is 1).
-        
-        Notes:
-        ------
+        num_cores : int
+            The number of CPU cores to use for the simulation. Unused (see Notes); there is no default value.
+        return_statevector : bool
+            Whether to return the statevector instead of probabilities.
+
+        Notes
+        -----
         The input argument `num_cores` is unused with pennylane as a solver backend as pennylane does not support parallel statevector simulation.
         """
         self.num_qubits = num_qubits
@@ -57,8 +64,8 @@ class PureStateSolver:
 
         Returns
         -------
-        np.ndarray
-            The probabilities of measuring the specified qubits in the computational basis.
+        np.ndarray[np.float64] | np.ndarray[np.complex128]
+            The probabilities of all 2^n basis states, or the statevector if `return_statevector` is True. Both are in big-endian order (qubit 0 is the most significant bit of the state index).
         """
         dev = qml.device("lightning.qubit", wires=self.num_qubits)
 
@@ -72,14 +79,14 @@ class PureStateSolver:
             Parameters
             ----------
             qubits : list[int]
-                The list of qubits for which to compute the probabilities.
+                The list of qubits for which to compute the probabilities (`solve` passes all qubits).
             return_statevector : bool
-                Whether to return the statevector or the probabilities (default is False).
+                Whether to return the statevector or the probabilities (defaults to the value of `self.return_statevector` when `solve` is called).
 
             Returns
             -------
             np.ndarray[np.float64] | np.ndarray[np.complex128]
-                The probabilities of measuring the specified qubits in the computational basis if return_statevector is False, otherwise the statevector of the quantum circuit.
+                The big-endian joint probabilities of `qubits` (in the listed order) if return_statevector is False, otherwise the big-endian statevector of the quantum circuit.
             """
             instruction_map = {
                 "x": lambda q: qml.X(q[0]),

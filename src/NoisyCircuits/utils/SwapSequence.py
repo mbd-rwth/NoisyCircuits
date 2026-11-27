@@ -3,27 +3,34 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module builds the connectivity map for the given hardware for the number of qubits used. This module also generates the shortest path to connect qubits in the hardware to ensure that the least possible number of SWAP operations are performed to connect two qubits on the system hardware. It is not meant to be used as a standalone module, but could be used to determine qubit connection paths for a given qubit layout which is provided as a dictionary.
+This module provides the SWAP routing used by the gate decompositions. It takes the connectivity of the qubits (an undirected adjacency dictionary) as input, finds shortest paths between qubits with a breadth-first search and generates the SWAP sequences that bring two qubits next to each other with the least possible number of SWAP operations. It is not meant to be used as a standalone module, but could be used to determine qubit connection paths for a given qubit layout which is provided as a dictionary.
 """
 from collections import deque
 
 
 class QubitCouplingMap:
     """
-    Module that builds the connectivity map for the given hardware for the number of qubits used. This module also generates the shortest path to connect qubits in the hardware to ensure that the least possible number of SWAP operations are performed to connect two qubits on the system hardware.
+    Class that computes shortest paths (breadth-first search) and SWAP sequences on a given qubit connectivity, so that two qubits can be brought next to each other with the least possible number of SWAP operations.
+
+    Parameters
+    ----------
+    num_qubits : int
+        Total number of qubits in the system that are utilized.
+    connectivity : dict
+        Undirected adjacency of the qubits, ``{q: [neighbours]}``.
+
+    Attributes
+    ----------
+    logical_to_physical : dict[int, int]
+        Current position of each logical qubit. Identity outside `generate_swap_sequence`.
+    physical_to_logical : dict[int, int]
+        Inverse of logical_to_physical.
     """
     def __init__(self,
                  num_qubits:int,
                  connectivity:dict)->None:
         """
-        Constructor for the module.
-
-        Parameters
-        ----------
-        num_qubits : int
-            Total number of qubits in the system that are utilized.
-        connectivity : dict
-            Dictionary containing the directionality of the qubits (control-target pairings.)
+        Initializes the QubitCouplingMap class.
         """
         self.num_qubits = num_qubits
         self.connectivity = connectivity
@@ -39,14 +46,14 @@ class QubitCouplingMap:
         Parameters
         ----------
         start : int
-            Starting qubit
+            Starting qubit (physical position).
         end : int
-            Target qubit
-            
+            Target qubit (physical position).
+
         Returns
         -------
         list
-            Path from start to end qubit
+            Path from start to end qubit, both included (``[start]`` if start == end).
         
         Raises
         ------
@@ -85,18 +92,25 @@ class QubitCouplingMap:
                             )->tuple:
         """
         Generate SWAP sequence to bring qubits close enough for interaction.
-        
+
+        Only the target moves: it is swapped step by step along a shortest path until it is next to the control. The mapping is reset to the identity before returning, so the caller is expected to apply the reverse swaps after the gate.
+
         Parameters
         ----------
         logical_control : int
             Logical control qubit
-        logical_target :int
+        logical_target : int
             Logical target qubit
-            
+
         Returns
         -------
-        tuple 
-            (forward_swaps, reverse_swaps, final_control_pos, final_target_pos)
+        tuple[list[tuple[int, int]], list[tuple[int, int]], int, int]
+            (forward_swaps, reverse_swaps, final_control_pos, final_target_pos): forward_swaps are pairs of physical positions to swap in order; reverse_swaps is forward_swaps reversed; final_control_pos and final_target_pos are the physical positions of the two qubits after the forward swaps. If the qubits are already coupled, both lists are empty and the current positions are returned.
+
+        Raises
+        ------
+        ValueError
+            If no path is found between the qubits (from `find_shortest_path`).
         """
         # Get current physical positions
         control_pos = self.logical_to_physical[logical_control]
@@ -142,9 +156,9 @@ class QubitCouplingMap:
         Parameters
         ----------
         qubit1 : int
-            First qubit in SWAP
+            Physical position of the first qubit in the SWAP.
         qubit2 : int
-            Second qubit in SWAP
+            Physical position of the second qubit in the SWAP.
         """
         # Get logical qubits at these physical positions
         logical1 = self.physical_to_logical[qubit1]

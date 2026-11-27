@@ -1,3 +1,15 @@
+/**
+ * This code is part of NoisyCircuits, (C) Sathyamurthy Hegde 2025, 2026
+ * 
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
+ */
+
+/**
+ * This header file implements the execution of the MPI Monte-Carlo Wavefunction simulator (used by SimulatorMPI.cpp):
+ * the circuit and noise model are broadcast from the root rank, the trajectories are split over the ranks, every rank runs its share with the
+ * grouped trajectory loop of GroupTrajectories.hpp, and the per-rank sums are reduced and averaged on the root rank.
+ */
+
 #pragma once
 #include "Communicator.hpp"
 #include "TypeDefs.hpp"
@@ -5,10 +17,51 @@
 #include "GroupTrajectories.hpp"
 
 
+/**
+ * Function that sets the default number of OpenMP threads (omp_set_num_threads) for parallel regions without a num_threads clause
+ *
+ * Inputs:
+ *      num_threads : const unsigned int
+ *          Number of threads
+ *
+ * Returns:
+ *      None
+ */
 void set_num_threads(cuint num_threads){
     omp_set_num_threads(num_threads);
 }
 
+/**
+ * Function that runs this rank's share of the MCWF trajectories and returns the per-basis-state sum of their probabilities
+ *
+ * Inputs:
+ *      instruction_list : std::list<ItemEntry>&
+ *          Reference to the instructions of the circuit (not modified)
+ *      single_qubit_instructions : std::vector<noise_map>&
+ *          Reference to the single qubit noise instructions
+ *      two_qubit_instructions : noise_map2q
+ *          Two qubit noise instructions (copied)
+ *      num_qubits : std::size_t
+ *          Total number of qubits in the circuit
+ *      trajectories_on_rank : int
+ *          Number of trajectories to run on this rank (negative values count as 0)
+ *      total_trajectories : int
+ *          Total number of trajectories over all ranks
+ *      num_threads : const unsigned int
+ *          Number of OpenMP threads on this rank (also set as the OpenMP default via set_num_threads)
+ *      rank : int
+ *          Rank of this process
+ *      size : int
+ *          Number of ranks
+ *
+ * Returns:
+ *      std::vector<double>
+ *          Sum over this rank's trajectories of |psi_i|^2 for every basis index i (2^num_qubits entries, not averaged)
+ *
+ * Notes:
+ *      With T = total_trajectories, the first trajectory index of this rank is rank * (T / size) + min(rank, T % size), matching distribute_trajectory.
+ *      Trajectory t uses the seed 42 + t, so the ranks together use the seeds 42 .. 42 + T - 1, as the shared memory solver does.
+ */
 std::vector<double> run_trajectories_in_rank(std::list<ItemEntry>& instruction_list, std::vector<noise_map>& single_qubit_instructions, noise_map2q two_qubit_instructions, std::size_t num_qubits, int trajectories_on_rank, int total_trajectories, cuint num_threads, int rank, int size){
     set_num_threads(num_threads);
     const std::vector<ItemEntry> instructions(instruction_list.begin(), instruction_list.end());
@@ -29,6 +82,38 @@ std::vector<double> run_trajectories_in_rank(std::list<ItemEntry>& instruction_l
 }
 
 
+/**
+ * Function that runs the MPI MCWF simulation on all ranks of comm (collective)
+ *
+ * Inputs:
+ *      instruction_list : std::list<ItemEntry>&
+ *          Instructions of the circuit; only read on root, replaced by root's instructions on every rank (broadcast_all)
+ *      single_qubit_instructions : std::vector<noise_map>&
+ *          Single qubit noise instructions; only read on root, replaced on every rank
+ *      two_qubit_instructions : noise_map2q
+ *          Two qubit noise instructions; only read on root
+ *      num_qubits : std::size_t
+ *          Total number of qubits in the circuit
+ *      total_trajectories : int
+ *          Total number of trajectories over all ranks (read on root)
+ *      num_threads : const unsigned int
+ *          Number of OpenMP threads per rank
+ *      root : int
+ *          Rank that holds the input and receives the result
+ *      comm : MPI_Comm
+ *          Communicator
+ *
+ * Returns:
+ *      std::vector<double>
+ *          On root: the trajectory-averaged probability of every basis state (2^num_qubits entries). On the other ranks: an empty vector
+ *
+ * Throws:
+ *      std::invalid_argument
+ *          - The circuit is empty after the broadcast (on every rank)
+ *          - A gate is not supported (on every rank, from resolve_gate_functions)
+ *      std::runtime_error
+ *          - On root, from distribute_trajectory, if total_trajectories <= 0
+ */
 std::vector<double> execute(std::list<ItemEntry>& instruction_list, std::vector<noise_map>& single_qubit_instructions, noise_map2q two_qubit_instructions, std::size_t num_qubits, int total_trajectories, cuint num_threads, int root, MPI_Comm comm){
     int rank, num_ranks;
     MPI_Comm_rank(comm, &rank);

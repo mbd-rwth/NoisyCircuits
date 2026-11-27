@@ -5,59 +5,64 @@
  */
 
 /**
- * 
+ * This header file implements cache blocking for the noise-free statevector simulation (pure_state_solver in Simulator.cpp).
+ * The lowest b qubits ("low" qubits) of the statevector form a chunk of 2^b consecutive amplitudes, the remaining qubits ("high" qubits)
+ * select the chunk. Every gate is classified by how it acts on a chunk (classify_gate), the gates are grouped into stages (build_stages),
+ * and each chunk-local stage is applied chunk by chunk, so that a chunk stays in the cache of one core for all gates of the stage.
+ * Gates that act non-diagonally on a high qubit are applied to the full statevector by their gate function.
  */
 
 #pragma once
 #include "TypeDefs.hpp"
 #include "QuantumGates.hpp"
 
+// Pointer to a gate function of QuantumGates.hpp: (state, q1, q2, num_qubits, theta, U, target_qubits, thread_count), see gate_function_mapper
 using GateFunction = void(*)(complex128* __restrict__, const std::size_t, const std::size_t, const std::size_t, const double, const matrix&, const std::vector<std::size_t>&, cuint);
 
-// Number of qubits that perfectly into the L2 cache of a core --> Set to 1MiB which corresponds to 16 qubits
+// Maximum number of low qubits b of a chunk: 2^16 amplitudes x 16 B = 1 MiB fits the L2 cache of a core (choose_block_qubits may shrink it)
 constexpr std::size_t CACHE_BLOCK_QUBITS = 16;
-// Smaller statevectors can stay in the L2/L3 cache without blocking required
+// Cache blocking starts at 20 qubits (16 MiB statevector); smaller statevectors (up to 8 MiB) stay in the shared L3 cache and are not blocked
 constexpr std::size_t MIN_CACHE_BLOCKING_QUBITS = 20;
-// Minimum number of chunks per thread
+// Target number of chunks per thread; the chunk size is reduced until it is met or MIN_BLOCK_QUBITS is reached
 constexpr std::size_t MIN_CHUNKS_PER_THREAD = 4;
 // Lower bound on the chunk size when shrinking for many threads
 constexpr std::size_t MIN_BLOCK_QUBITS = 10;
 
 
 /**
- * Defines the application of a gate to 1 chunk
+ * Defines how a gate is applied to one chunk
  */
 enum class ChunkApplication : unsigned char {
-    Global,         // Acts non-diagonally on a high qubit
-    Skip,           // Identity gate added
-    Kernel,         // All qubits applied are low
-    Phase,          // All qubits applied are high
-    ZOnLow,         // CZ gate with a high control and low target
-    XOnLow,         // CX gate with a high control and low target
+    Global,         // Acts non-diagonally on a high qubit: applied to the full statevector by its gate function
+    Skip,           // "unitary" instruction whose matrix is exactly the identity: dropped
+    Kernel,         // All qubits are low: the gate function is applied to the chunk
+    Phase,          // Diagonal gate (rz, p, cz, rzz, diagonal unitary) whose qubits are all high: one phase per chunk
+    ZOnLow,         // CZ gate with one high and one low qubit
+    XOnLow,         // CX gate with a high control and a low target
     RZOnLow,        // RZZ gate with one high qubit and one low qubit
-    DiagonalOnLow   // Diagonal unitary on high and low qubits
+    DiagonalOnLow   // Diagonal unitary on high and low qubits: one diagonal matrix on the low qubits per chunk
 };
 
 /**
- * Struct to hold per computed data
+ * Struct that holds the classification of a gate and the data precomputed for its chunk application
  */
 struct BlockedGate{
-    ChunkApplication application = ChunkApplication::Global;
-    std::size_t q1 = 0;
-    std::size_t q2 = 0;
-    std::vector<std::size_t> high_bits;
-    std::vector<complex128> phases;
-    std::size_t low_qubit = 0;
-    std::vector<std::size_t> low_targets;
-    std::vector<matrix> reduced_diagonals;
+    ChunkApplication application = ChunkApplication::Global;    // How the gate is applied to a chunk
+    std::size_t q1 = 0;                                         // First qubit of the instruction (qubits[0])
+    std::size_t q2 = 0;                                         // Second qubit of the instruction, or q1 for a single qubit gate (see second_qubit)
+    std::vector<std::size_t> high_bits;                         // Positions of the high qubits in the chunk index (qubit - b)
+    std::vector<complex128> phases;                             // Phase: phase for each value of the high qubits (see high_qubit_values)
+    std::size_t low_qubit = 0;                                  // ZOnLow, XOnLow, RZOnLow: the low qubit
+    std::vector<std::size_t> low_targets;                       // DiagonalOnLow: the low qubits, in instruction order
+    std::vector<matrix> reduced_diagonals;                      // DiagonalOnLow: diagonal matrix on the low qubits for each value of the high qubits
 };
 
 /**
- * Struct to hold a single stage --> either chunk-local gates applied by the chunk or the single gate applied to the full state
+ * Struct to hold a single stage --> either chunk-local gates applied chunk by chunk or a single gate applied to the full state
  */
 struct BlockedStage{
-    bool local;
-    std::vector<std::size_t> gates;
+    bool local;                         // True for a chunk-local stage, false for a single Global gate
+    std::vector<std::size_t> gates;     // Instruction indices of the gates of the stage, in the order of application
 };
 
 /**
@@ -84,9 +89,9 @@ static inline std::size_t second_qubit(const std::vector<std::size_t>& qubits){
  *      high_bits : const std::vector<std::size_t>&
  *          Reference to the bit positions of the high qubits
  * 
- * Return:
+ * Returns:
  *      std::size_t
- *          Index whose bit j is the value of the high qubit
+ *          Index whose bit j is the value of the high qubit at bit position high_bits[j] of the chunk index
  */
 static inline std::size_t high_qubit_values(const std::size_t chunk, const std::vector<std::size_t>& high_bits){
     std::size_t values = 0;
@@ -268,12 +273,12 @@ static BlockedGate classify_gate(const ItemEntry& instruction, const std::size_t
 }
 
 /**
- * Function to group gates into stages --> Every gate gets 1 round where even rounds are local stages and odd rounds are global gates. A gate goes into the earliest round of its kind that is not earlier than the round of the last gate on any of its qubits, so gates that share a qubit keep their order. Within a round the gates keep their order.
+ * Function to group gates into stages --> Every gate gets 1 round where even rounds hold chunk-local gates and odd rounds hold Global gates. A gate goes into the earliest round of its kind that is not earlier than the round of the last gate on any of its qubits, so gates that share a qubit keep their order. Within a round the gates keep their order. Skip gates are dropped. Each non-empty even round becomes one local stage, and each gate of an odd round becomes a stage of its own.
  * 
  * Inputs:
  *      instruction_list : const std::vector<ItemEntry>&
  *          Reference to the instructions of the circuit
- *      blocked_gates : cosnt std::vector<BlockedGate>&
+ *      blocked_gates : const std::vector<BlockedGate>&
  *          Reference to the chunk application of the instruction
  *      num_qubits : const std::size_t
  *          Total number of qubits in the circuit
@@ -382,7 +387,9 @@ static inline void apply_gate_to_chunk(complex128* __restrict__ chunk, const std
 }
 
 /**
- * Function to choose the number of low qubits b or returns 0 if the state is too small for cache blocking
+ * Function to choose the number of low qubits b or returns 0 if the state is too small for cache blocking (fewer than MIN_CACHE_BLOCKING_QUBITS
+ * qubits). b starts at CACHE_BLOCK_QUBITS and is reduced while there are fewer than MIN_CHUNKS_PER_THREAD chunks per thread, but not below
+ * MIN_BLOCK_QUBITS.
  * 
  * Inputs:
  *      num_qubits : const std::size_t

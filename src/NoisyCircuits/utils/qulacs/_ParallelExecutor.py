@@ -3,7 +3,9 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module is responsible for running the MCWF simulations in parallel for noisy quantum circuit simulations using qulacs as a quantum circuit simulator backend. It is not meant to be called independently by a user but instead to be used as a helper module within the QuantumCircuit module to perform MCWF trajectory simulations in a parallel (shared/distributed memory) environment.
+This module is responsible for running the MCWF simulations in parallel for noisy quantum circuit simulations using qulacs as a quantum circuit simulator backend. It is not meant to be called independently by a user but instead to be used as a helper module within the QuantumCircuit module to perform MCWF trajectory simulations in parallel with Ray actors on a single node (shared memory).
+
+The class RemoteExecutor is a Ray actor. QuantumCircuit creates one actor per core, sends each trajectory to one actor with `run.remote(traj_id, instruction_list)`, collects the accumulated probabilities with `get.remote()` and divides their sum by the number of trajectories. Importing this module sets OMP_NUM_THREADS, MKL_NUM_THREADS and OPENBLAS_NUM_THREADS to 1.
 """
 import os
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -34,10 +36,10 @@ class RemoteExecutor:
         ----------
         num_qubits : int
             Number of qubits in the quantum circuit.
-        single_qubit_noise : dict
-            Dictionary containing the noise operators for single qubit gates.
-        two_qubit_noise : dict
-            Dictionary containing the noise operators for two qubit gates.
+        single_qubit_noise : np.ndarray
+            Object array with one row ``(qubit, {gate_name: [2x2 Kraus operators]})`` per qubit, as built by QuantumCircuit with ``np.array(list(single_qubit_error.items()))``. Rows are looked up by position, so row k must belong to qubit k.
+        two_qubit_noise : np.ndarray
+            Object array with one row ``(gate_name, {(q1, q2): [4x4 Kraus operators]})`` per two qubit gate, built the same way. The Kraus operators are little-endian: ``q1`` is the least significant bit of the matrix index.
         """
         self.num_qubits = num_qubits
         self.single_qubit_noise = single_qubit_noise
@@ -74,7 +76,7 @@ class RemoteExecutor:
                                    qubit_index:list[int]
                                    )->np.ndarray[np.complex128]:
         """
-        Private method that applies applies the noise operator for single qubit gates.
+        Private method that applies the noise operator for single qubit gates.
 
         Parameters
         ----------
@@ -106,12 +108,12 @@ class RemoteExecutor:
 
         Parameters
         ----------
-        state : np.ndarray[np.complex128])
+        state : np.ndarray[np.complex128]
             Current statevector of the quantum system.
         gate_name : str
             Name of the gate previously applied.
         qubit_index : list[int]
-            List of qubits that the noise must be applied to.
+            The two qubits that the noise must be applied to, in the order of the noise dictionary key.
         
         Returns
         -------
@@ -154,14 +156,16 @@ class RemoteExecutor:
             instruction_list:list[list[str, list[int], float|None]]
         )->None:
         """
-        Main method of the module to execute the MCWF trajectories.
+        Runs one MCWF trajectory and adds its probabilities to the accumulated sum of this actor.
+
+        The result is not returned; read the accumulated sum with `get()`.
 
         Parameters
         ----------
         traj_id : int
-            Trajectory ID for the simulation.
-        instruction_list : list[list[str, list[int], float|None]]
-            List of instructions to build the quantum circuit.
+            Trajectory ID for the simulation. The NumPy random generator is seeded with ``42 + traj_id``.
+        instruction_list : list[list[str, list[int], float]]
+            List of instructions ``[gate_name, qubits, parameter]`` to build the quantum circuit; single qubit gates repeat the qubit (``["rx", [0, 0], 3.14159]``) and gates without a parameter use 0 (``["cz", [0, 1], 0]``).
 
         Returns
         -------
@@ -182,8 +186,8 @@ class RemoteExecutor:
 
             Returns
             -------
-            np.ndarray[np.float64]
-                Probabilities after executing the trajectory.
+            np.ndarray[np.complex128]
+                Final statevector of the trajectory (little-endian); `run` converts it to probabilities.
             """
             np.random.seed(42 + traj_id)
             init_state = np.zeros(2**self.num_qubits, dtype=np.complex128)
@@ -209,13 +213,13 @@ class RemoteExecutor:
         Returns
         -------
         np.ndarray[np.float64]
-            Accumulated probabilities after all trajectories.
+            Sum (not the average) of the probabilities of all 2^n basis states over the trajectories run by this actor since the last `reset()`, in little-endian order (qubit 0 is the least significant bit of the state index).
         """
         return self.probs_sum
     
     def reset(self)->None:
         """
-        Method to reset the accumulated probabilities and the measured qubits.
+        Method to reset the accumulated probabilities to zero.
         """
         self.probs_sum = np.zeros(2**self.num_qubits, dtype=np.float64)
         

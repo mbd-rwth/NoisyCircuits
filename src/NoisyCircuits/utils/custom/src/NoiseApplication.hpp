@@ -5,7 +5,13 @@
  */
 
  /**
-  * This header file consists of all necessary functions to apply noise operators for a noise-aware simulation on a shared memory program with single threaded behaviour.
+  * This header file provides the Kraus channel representation and the functions that apply noise in the Monte Carlo wavefunction
+  * (trajectory) simulation: the Kraus operator of a noisy gate is sampled with the probabilities Tr(K_k^\dagger K_k rho) computed from the
+  * reduced density matrix rho of the target qubit(s).
+  * KrausChannel, build_channel, matrix_mult, update_reduced_density_matrix and get_kraus_probs are used by the grouped multi-threaded
+  * trajectory simulation in GroupTrajectories.hpp. The single threaded functions that work on the full statevector of one trajectory
+  * (get_reduced_density_matrix*, apply_matrix_single_qubit, apply_matrix_two_qubit, apply_noise_channel, apply_noise_gate) are reached
+  * only from single_trajectory in Simulator.cpp, which has no callers.
   */
 
 #pragma once
@@ -14,7 +20,7 @@
 
 
 // --------------------------------------------------------------------------------------------------------------------------------------
-// Code Section for Noise Application
+// Code Section for Kraus Channels and Kraus Operator Probabilities
 // --------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -22,22 +28,23 @@
  * Operator struct to hold the Kraus channels for single and two qubit gates
  */
 struct KrausChannel{
-    std::size_t num_targets = 0;        // Number of target qubits
+    std::size_t num_targets = 0;        // Number of target qubits (1 or 2); 0 marks a noiseless instruction (empty channel)
     std::size_t num_ops = 0;            // Number of Kraus operators
-    std::vector<complex128> kraus;      // K_k, operator blocks of size (d, d)
-    std::vector<complex128> K_dag_K;    // Output of K_k^\dagger K_k for all operators
+    std::vector<complex128> kraus;      // K_k, num_ops row-major blocks of size (d, d) with d = 2^num_targets
+    std::vector<complex128> K_dag_K;    // K_k^\dagger K_k for all operators, same layout as kraus
 };
 
 /**
- * Function to convert a set of kraus operators to a full channel
+ * Function to convert a set of Kraus operators to a KrausChannel
  * 
  * Inputs:
  *      noise_operators : const std::vector<matrix>&
- *          Reference to the set of Kraus operators into a KrausChannel
+ *          Reference to the Kraus operators of one channel, all of dimension d = 2 (one qubit) or d = 4 (two qubits)
  * 
  * Returns:
  *      KrausChannel
- *          Kraus operators and their product of K^\dagger K
+ *          Kraus operators and their products K^\dagger K. num_targets is inferred from d (1 for d = 2, otherwise 2);
+ *          an empty input gives the noiseless channel with num_targets = 0
  */
 static inline KrausChannel build_channel(const std::vector<matrix>& noise_operators){
     KrausChannel channel;
@@ -80,7 +87,7 @@ static inline KrausChannel build_channel(const std::vector<matrix>& noise_operat
  *      d : const std::size_t
  *          Matrix dimension
  * 
- * Retturns:
+ * Returns:
  *      None
  */
 static inline void matrix_mult(const complex128* __restrict__ A, const complex128* __restrict__ B, complex128* __restrict__ C, const std::size_t d){
@@ -338,7 +345,7 @@ static inline void apply_matrix_two_qubit(complex128* __restrict__ state, const 
 }
 
 // --------------------------------------------------------------------------------------------------------------------------------------
-// Code Section for Noise Application
+// Code Section for Noise Application to a Full Statevector
 // --------------------------------------------------------------------------------------------------------------------------------------
 
 /**
@@ -372,7 +379,9 @@ static inline void get_reduced_density_matrix(const complex128* __restrict__ sta
 }
 
 /**
- * Function that applies the noise to the statevector inplace
+ * Function that samples a Kraus operator K_c of the channel with probability p_c = Tr(K_c^\dagger K_c rho) and applies the fused,
+ * normalised matrix (K_c U) / sqrt(p_c) to the statevector inplace, i.e. the gate U and the noise in one step (only K_c / sqrt(p_c) if
+ * gate is nullptr). state holds the state before the gate.
  * 
  * Inputs:
  *      state : complex128*
@@ -384,11 +393,11 @@ static inline void get_reduced_density_matrix(const complex128* __restrict__ sta
  *      num_qubits : const std::size_t
  *          Total number of qubits in the system
  *      channel : const KrausChannel&
- *          Kraus channel of the instruction
+ *          Kraus channel of the instruction (num_targets 1 or 2)
  *      rho : const complex128*
- *          Pointer to the reduced density matrix
+ *          Pointer to the reduced density matrix of the target qubit(s) after the gate, U rho U^\dagger (the current one if gate is nullptr)
  *      gate : const complex128*
- *          Pointer to gate matrix U
+ *          Pointer to the gate matrix U in row-major order, or nullptr to apply the noise only
  *      traj_engine : std::mt19937_64&
  *          Reference to the RNG engine
  * 

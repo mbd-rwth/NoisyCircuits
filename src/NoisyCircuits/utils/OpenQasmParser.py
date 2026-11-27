@@ -19,7 +19,7 @@ import os
 
 class NotAnEmptyCircuitError(Exception):
     """
-    Error raised when the Quantum Circuit already contains instructions and append_circuit is set to False.
+    Error raised when the Quantum Circuit already contains instructions and append_to_circuit is set to False.
     """
     pass
 
@@ -56,18 +56,20 @@ class Parser:
     """
     Helper Class to parse OpenQASM 3.0 files to extract the quantum circuit and write it to the instruction list for use in the simulator.
 
-    Supported are gate calls on single qubits of declared registers (``q[0]``, ``q[-1]``, scalar ``qubit r;``) or on physical qubits (``$3``), with at most one parameter given as a constant expression (numbers, ``pi``/``tau``/``euler``, ``+ - * / **``, unary ``-`` and the functions in ``_FUNCTIONS``). Include statements, classical declarations, gate definitions, barriers, delays and pragmas are ignored, and measurements are allowed only at the end of the circuit. Everything else raises a ValueError instead of being skipped.
+    Supported are gate calls on single qubits of declared registers (``q[0]``, ``q[-1]``, scalar ``qubit r;``) or on physical qubits (``$3``), with at most one parameter given as a constant expression (numbers, ``pi``/``π``, ``tau``/``τ``, ``euler``/``ℇ``, ``+ - * / **``, unary ``+``/``-`` and the one-argument functions in ``_FUNCTIONS``). Physical qubits (``$n``) cannot be mixed with qubit declarations in the same file. Include statements, classical declarations, gate definitions, barriers, delays and pragmas are ignored, and measurements are allowed only at the end of the circuit. Everything else raises a ValueError instead of being skipped.
+
+    The gates in the file must already be basis gates of the device: they are not translated or decomposed.
 
     Parameters
     ----------
     file_path : str
         The path to the OpenQASM 3.0 file to be parsed.
     instruction_list : list
-        The list to which the parsed instructions will be appended.
-    append_circuit : bool
-        A flag to indicate whether to add instructions to an existing quantum circuit or whether it needs to be a new circuit.
+        The list to which the parsed instructions will be appended (modified in place).
+    append_to_circuit : bool
+        A flag to indicate whether to add instructions to an existing quantum circuit or whether it needs to be a new circuit. Defaults to False.
     basis_gates : list[list[str]]
-        The basis gates of the quantum device.
+        The basis gates of the quantum device. Required, although the default is None.
     qubit_layout : list[int] | None
         Physical qubits of the circuit (logical qubit i is qubit_layout[i]). Physical qubits ``$p`` in the file are mapped to qubit_layout.index(p). If None, ``$p`` is mapped to logical qubit p.
 
@@ -76,9 +78,9 @@ class Parser:
     FileNotFoundError
         If the specified file does not exist.
     TypeError
-        If append_circuit is not a boolean.
+        If append_to_circuit is not a boolean.
     NotAnEmptyCircuitError
-        If the Quantum Circuit already contains instructions and append_circuit is set to False.
+        If the Quantum Circuit already contains instructions and append_to_circuit is set to False.
     ValueError
         If basis_gates is None.
     """
@@ -90,7 +92,7 @@ class Parser:
                 qubit_layout : list[int] | None = None
                 )->None:
         """
-        Initializes the Parser object with the given file path, instruction list, and append circuit flag.
+        Initializes the Parser object with the given file path, instruction list, append flag, basis gates and qubit layout.
         """
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"File {file_path} does not exist.")
@@ -233,7 +235,7 @@ class Parser:
         Raises
         ------
         ValueError
-            If the operand is an undeclared register, a whole register, a slice or set, an index out of range, or a physical qubit that is not in the qubit layout.
+            If the operand is an undeclared register, a whole register, a slice or set, an index that is not an integer literal or out of range, an index on a single qubit declared without size, a physical qubit that is not in the qubit layout, or a physical qubit in a file that declares qubits.
         """
         if isinstance(qubit, ast.Identifier) and qubit.name.startswith("$"):
             if self._registers:
@@ -275,12 +277,15 @@ class Parser:
         Returns
         -------
         list[list[str, list[int], float|np.ndarray]]
-            A list of instructions with each instruction represented by a list of gate, qubits and parameters. Generated to be compatible with the NoisyCircuits simulators.
+            The instruction_list passed to the constructor (the same object, extended in place). Each parsed gate is appended as ``[name, [q, q], param]`` for single-qubit gates and ``[name, [q0, q1], param]`` for two-qubit gates, with logical qubit indices and ``param`` 0.0 if the gate has no parameter.
 
         Raises
         ------
+        openqasm3.parser.QASM3ParsingError
+            If the file is not valid OpenQASM 3.
         ValueError
-            If the file contains statements, gate modifiers, operands or parameters that cannot be simulated.
+            - If the file contains statements, gate modifiers, operands or parameters that cannot be simulated.
+            - If any instruction in the list (including previously present ones) is not a basis gate or ``unitary``. The parsed instructions have already been appended at that point.
         """
         with open(self.file_path, "r") as f:
             qasm_code = f.read()

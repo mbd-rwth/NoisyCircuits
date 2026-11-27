@@ -20,7 +20,7 @@
  * 
  * Returns:
  *      matrix
- *          The matrix representing the noise operator retreived from the numpy array.
+ *          The matrix representing the noise operator retrieved from the numpy array.
  */
 static inline matrix to_matrix(const py::array& array_object){
     auto arr = py::array_t<complex128, py::array::c_style | py::array::forcecast>(array_object);
@@ -47,7 +47,7 @@ static inline matrix to_matrix(const py::array& array_object){
  *          A vector of an unordered map of gate-names and Kraus operators where the index of the vector represents the qubit number.
  * 
  * Notes:
- *      See _post_process_single_qubit_errors method in BuildQubitGateModel.py and __init__ of QuantumCircuit.py for more information on the structure of the dictionary. The qubit numbers must be in ascending order for this processing to work.
+ *      See _post_process_single_qubit_errors method in BuildQubitGateModel.py and __init__ of QuantumCircuit.py for more information on the structure of the dictionary. The qubit keys are not used: the vector is filled in the iteration order of the dictionary, so the keys must be exactly 0, 1, ..., n-1 in this order.
  */
 static inline std::vector<noise_map> parse_single_qubit_noise(const py::dict& noise_dictionary){
     std::vector<noise_map> noise_list;
@@ -124,8 +124,13 @@ static inline noise_map2q parse_two_qubit_noise(const py::dict& noise_dictionary
  *      const std::vector<matrix>& 
  *          A reference to the vector of Kraus operators (complex valued matrices) that represent the noise instructions for the applied gate on a qubit or pair of qubits.
  * 
+ * Throws:
+ *      std::out_of_range
+ *          - Single qubit gate: the gate name is missing from the noise map of qubit q1 (q1 itself is not range checked)
+ *          - Two qubit gate: the gate name or the ordered pair (q1, q2) is missing from the two qubit noise
+ * 
  * Notes:
- *      Two qubit indices are queried for the inputs to maintain consistent flow with single qubit gates having q1 and q2 with the same value.
+ *      Two qubit indices are queried for the inputs to maintain consistent flow with single qubit gates having q1 and q2 with the same value: q1 == q2 selects the single qubit noise of q1.
  */
 const std::vector<matrix>& get_matrix_list_for_instruction(const std::string& gate_name, const std::vector<noise_map>& single_qubit_instructions, const noise_map2q& two_qubit_instructions, const std::size_t q1, const std::size_t q2){
     if (q1 == q2){

@@ -5,17 +5,22 @@
 """
 This module provides the ability for the QuantumCircuit module to perform a pure statevector simulation for a specific quantum circuit using Qulacs as a quantum circuit simulator backend. Alternatively, the user can opt to use just this method to perform a pure statevector simulation using a custom instruction set as long as the gates applied belong to the set of gates pre-defined by the QPU basis gates from the IBM Eagle/Heron QPU architectures. It is recommended to run all simulations via the QuantumCircuit module in order to allow for the correct decomposition of quantum gates according to the QPU's basis gates.
 
+Each instruction is a list ``[gate_name, qubits, parameter]``. Single-qubit gates repeat the qubit (``["rx", [0, 0], np.pi]``), two-qubit gates list control and target (``["cz", [0, 1], 0]``), and the parameter is the rotation angle in radians or 0 for gates without a parameter.
+
+The output covers all 2^n basis states in little-endian order: qubit 0 is the least significant bit of the state index.
+
 Example:
     >>> import numpy as np
-    >>> from NoisyCircuits.utils.PureStateSolver import PureStateSolver
-    >>> instruction_list = []
-    >>> instruction_list.append(["rx", [0], np.pi])
-    >>> instruction_list.append(["ecr", [0, 1], None])
+    >>> from NoisyCircuits.utils.qulacs import PureStateSolver
+    >>> instruction_list = [["rx", [0, 0], np.pi], ["cz", [0, 1], 0]]
     >>> solver = PureStateSolver(num_qubits=2, instruction_list=instruction_list, num_cores=1, return_statevector=False)
-    >>> solver.solve(qubits=[0,1])
-    [0.5, 0.5, 0.0, 0.0]
+    >>> np.round(solver.solve(), 6)
+    array([0., 1., 0., 0.])
+    >>> solver.return_statevector = True
+    >>> np.round(solver.solve(), 6)
+    array([ 0.+0.j,  0.-1.j,  0.+0.j, -0.-0.j])
 
-This module contains only one class `PureStateSolver` which has only one callable function `solve(qubits)` whose arguements are the qubits that are to be measured.
+This module contains only one class `PureStateSolver` which has only one callable function `solve()`, which takes no arguments.
 """
 import numpy as np
 from qulacs import QuantumCircuit, QuantumState
@@ -44,7 +49,7 @@ class PureStateSolver:
         instruction_list : list
             The list of instructions to be applied.
         num_cores : int
-            The number of CPU cores to use for the simulation.
+            The number of threads requested for the simulation. The value is only written to the QULACS_NUM_THREADS environment variable; it is not passed to Qulacs directly.
         return_statevector : bool
             Whether to return the statevector instead of probabilities.
         """
@@ -57,15 +62,10 @@ class PureStateSolver:
         """
         Performs the quantum circuit simulation using pure statevector methods.
 
-        Parameters
-        ----------
-        qubits : list[int]
-            The list of qubits for which to compute the probabilities.
-
         Returns
         -------
         np.ndarray[np.float64] | np.ndarray[np.complex128]
-            The probabilities of measuring each qubit in the computational basis or the statevector if return_statevector is True.
+            The probabilities of all 2^n basis states, or the statevector if return_statevector is True. Both are in little-endian order (qubit 0 is the least significant bit of the state index).
         """
         circuit = QuantumCircuit(self.num_qubits)
         state = QuantumState(self.num_qubits)

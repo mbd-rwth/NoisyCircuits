@@ -3,9 +3,22 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module allows users to create and simulate quantum circuits with noise models based on quantum machine calibration data in a distributed memory environment using MPI. It provides methods for adding gates, executing the circuit with Monte-Carlo simulations, and visualizing the circuit. It considers both single and two-qubit gate errors as well as measurement errors. The functionality is similar to the `QuantumCircuit` module.\n
+This module allows users to create and simulate quantum circuits with noise models based on quantum machine calibration data in a distributed memory environment using MPI. It provides methods for adding gates and executing the circuit with Monte-Carlo simulations. It considers both single and two-qubit gate errors as well as measurement errors. The functionality is similar to the `QuantumCircuit` module. It requires the compiled ``simulator_mpi`` extension module.\n
+
+The same script runs on every MPI rank (SPMD), e.g. started with ``srun -n 4 python my_script.py``:
 
 Example:\n
+    >>> from NoisyCircuits.QuantumCircuitMPI import QuantumCircuitMPI
+    >>> # my_noise_model: raw noise model dictionary, e.g. from NoisyCircuits.utils.GetNoiseModel or CreateNoiseModel (needed on every rank, only used on rank 0)
+    >>> circuit = QuantumCircuitMPI(num_qubits=3, noise_model=my_noise_model, backend_qpu_type="heron", cores_per_rank=2, verbose=False)
+    >>> circuit.H(0)
+    >>> circuit.CX(0, 1)
+    >>> circuit.CX(1, 2)
+    >>> probs = circuit.execute(qubits=[0, 1, 2], num_trajectories=100) # called on all ranks; returns the array on rank 0 and None on all other ranks
+    >>> if probs is not None:
+    ...     print(probs.shape)
+    (8,)
+    >>> circuit.finalize_mpi() # called on all ranks
 """
 
 import sys
@@ -20,6 +33,14 @@ from types import TracebackType
 
 
 def _launch_rank() -> int:
+    """
+    Returns the rank of this process as set by the launcher, read from the first of the environment variables PMIX_RANK, OMPI_COMM_WORLD_RANK and SLURM_PROCID that is set.
+
+    Returns
+    -------
+    int
+        The launcher rank, or 0 if none of the variables is set.
+    """
     for var in ("PMIX_RANK", "OMPI_COMM_WORLD_RANK", "SLURM_PROCID"):
         if var in os.environ:
             return int(os.environ.get(var))
@@ -30,25 +51,53 @@ def _abort_on_uncaught_exception(
         exc_value : BaseException,
         exc_traceback : TracebackType | None
 ) -> None:
+    """
+    Replacement for ``sys.excepthook`` installed by QuantumCircuitMPI. Prints the uncaught exception with the default hook, flushes stdout and stderr and aborts all MPI ranks (MPI_Abort with error code 1, if MPI is initialized and not finalized), so that the other ranks do not hang.
+
+    Parameters
+    ----------
+    exc_type : type[BaseException]
+        Type of the uncaught exception.
+    exc_value : BaseException
+        The uncaught exception.
+    exc_traceback : TracebackType | None
+        Traceback of the exception.
+    """
     sys.__excepthook__(exc_type, exc_value, exc_traceback)
     sys.stdout.flush()
     sys.stderr.flush()
     simulator.abort_mpi(1)
 
 class _NullDecomposition:
+    """
+    Stand-in gate decomposer used by QuantumCircuitMPI on all ranks other than 0. Its instruction_list is empty and every other attribute is a function that accepts any arguments and returns None, so gate calls are no-ops on these ranks.
+    """
     instruction_list = []
     def __getattr__(
             self, 
             name : str
         ) -> Callable:
+        """
+        Returns a no-op function for any attribute name.
+
+        Parameters
+        ----------
+        name : str
+            Name of the attribute or method.
+
+        Returns
+        -------
+        Callable
+            A function that accepts any arguments and returns None.
+        """
         return lambda *args, **kwargs: None
 
 
 class QuantumCircuitMPI:
     r"""
-    This class allows a user to create a quantum circuit with error models imported either via API or via tabulated data for any gate-based quantum hardware that uses qubits. The in-built functionalities for gate decompositions and hardware mapping is currently restricted to IBM devices (as data is relatively easy to access from public access points) but users can use self composed circuits with hardware selections via importing the quantum circuit either via OpenQASM 3.0 data format or from qiskit quantum circuits.
+    This class allows a user to create a quantum circuit with error models imported either via API or via tabulated data for any gate-based quantum hardware that uses qubits. The in-built functionalities for gate decompositions and hardware mapping is currently restricted to IBM devices (as data is relatively easy to access from public access points) but users can use self composed circuits with hardware selections by importing the quantum circuit in the OpenQASM 3.0 data format (see :meth:`read_openqasm`). Importing qiskit quantum circuits is not implemented yet.
 
-    Only a limited amount of quantum circuits are available at the moment but supported gates are constantly added and updated.
+    Only a limited set of quantum gates is available at the moment but supported gates are constantly added and updated. Gate methods (``H``, ``CX``, ``RY``, ...) are provided by the gate decomposer of the selected QPU (see :class:`NoisyCircuits.utils.Decomposition.Decomposition`).
 
     Parameters
     ----------
@@ -59,33 +108,58 @@ class QuantumCircuitMPI:
     use_fractional : bool (Optional)
         A flag to determine whether to use fractional gates or not. Applicable to QPUs which allow fractional gates (Defaults to True)
     backend_qpu_type : str (Optional)
-        The QPU architecture to use. Default options are IBM's Eagle and Heron QPUs. Additional QPUs can be temporarily added along with imported circuits. See tutorial about this. (Defaults to heron)
+        The QPU architecture to use: a key of the registered basis gate sets (``basis_gate_set``). Built-in options are "eagle" and "heron" (IBM's Eagle and Heron QPUs). Additional QPUs can be temporarily added with :func:`NoisyCircuits.utils.GateSet.use_basis_gate_set` along with imported circuits. See tutorial about this. (Defaults to heron)
     cores_per_rank : int (Optional)
-        Number of CPU cores to use in each rank (Defaults to 1)
+        Number of CPU cores (threads) to use in each rank, also used for building the noise model and the layout optimization on rank 0 (Defaults to 1)
     threshold : float (Optional)
         The threshold for pruning errors in the noise model (Defaults to 1e-12)
     verbose : bool (Optional)
-        A flag to determine whether to print verbose outputs during the noise model construction. (Defaults to True)
+        A flag to determine whether to print verbose outputs during the noise model construction. (Defaults to False)
+    qubit_layout : str | list[int] | None (Optional)
+        Physical qubits of the device used for the circuit. None uses the physical qubits 0 to num_qubits-1. A list of num_qubits distinct physical qubits maps logical qubit i to qubit_layout[i]. A string ("nearest_neighbour" or "all_to_all") selects the qubits with the qubit layout optimizer (``QubitLayoutOptimizer``). (Defaults to None)
+    layout_optimization_time_limit : float (Optional)
+        Time limit in seconds for the qubit layout optimizer. Only used when qubit_layout is a string. (Defaults to 60.0)
+    layout_optimization_error_cutoff : float | dict | None (Optional)
+        Error cutoff used by the qubit layout optimizer to exclude qubits and couplers. A float applies to the single qubit, two qubit and readout errors; a dict with the keys "single", "double" and/or "readout" sets them separately; None disables the cutoff. Values must lie in [0, 1]. Only used when qubit_layout is a string. (Defaults to 0.25)
 
     Raises
     ------
-    TypeError : 
+    TypeError
         - num_qubits must be an integer
         - noise_model must be a dictionary
         - use_fractional must be a bool
         - backend_qpu_type must be a string
+        - cores_per_rank must be an integer
         - threshold must be a float
         - verbose must be a boolean.
-    ValueError :
+        - qubit_layout must be a list of integers, a string or None.
+        - layout_optimization_time_limit must be a float or int.
+        - layout_optimization_error_cutoff must be a float, dict or None.
+    ValueError
         - num_qubits must be a positive integer
-        - backend_qpu_type must be a defined QPU available within the package or ammendable to the package
+        - backend_qpu_type must be one of the registered QPU architectures
         - cores_per_rank must be a positive integer
-        - threshold must be between 0 and 1    
+        - threshold must be between 0 and 1 (inclusive)
+        - qubit_layout string must be "nearest_neighbour" or "all_to_all"; a qubit_layout list must contain num_qubits distinct non-negative qubit indices.
+        - layout_optimization_time_limit must be positive.
+        - layout_optimization_error_cutoff contains unknown keys or values outside [0, 1].
+        - The device has fewer usable qubits than num_qubits (layout optimizer, rank 0).
+        - The noise model has no data for qubits of the layout, or no data for the basis gates of the QPU (rank 0).
+        - The qubits of the layout are not connected on the device (rank 0).
 
-    Warnings
-    --------
+    Warns
+    -----
     RuntimeWarning
-        When a decomposition for the set QPU does not exist and must rely on an imported quantum circuit.    
+        When a decomposition for the set QPU does not exist and must rely on an imported quantum circuit (rank 0).
+
+    Notes
+    -----
+    The class follows the SPMD model: every MPI rank runs the same script with the same arguments.
+
+    - The constructor initializes MPI (``initialize_mpi``) and replaces ``sys.excepthook`` so that an uncaught exception on any rank aborts all ranks (MPI_Abort).
+    - The rank used in the constructor is read from the launcher environment (PMIX_RANK, OMPI_COMM_WORLD_RANK or SLURM_PROCID; 0 if none is set).
+    - Only rank 0 builds the noise model, holds the gate decomposer and the circuit, and parses OpenQASM files. On the other ranks the noise model attributes are empty, ``qubit_layout``, ``optimal_layout`` and ``excluded_couplers`` are None, and the gate decomposer is a stand-in whose gate methods do nothing. noise_model must still be a dictionary on every rank.
+    - All ranks must call :meth:`execute` (collective; the circuit and noise model are broadcast from rank 0) and finally :meth:`finalize_mpi`.
     """
     def __init__(
                 self,
@@ -101,7 +175,7 @@ class QuantumCircuitMPI:
                 layout_optimization_error_cutoff : float | dict | None = 0.25
     ) -> None:
         """
-        Initializes the QuantumCircuitMPI class with the specified number of qubits, noise model and other parameters.
+        Initializes MPI and the QuantumCircuitMPI class with the specified number of qubits, noise model and other parameters (noise model and gate decomposer on rank 0 only).
         """
         if not isinstance(num_qubits, int):
             raise TypeError("num_qubits must be of type int")
@@ -190,22 +264,22 @@ class QuantumCircuitMPI:
             name :str
     ) -> Callable:
         """
-        Delegate unknown attributes / methods to the selected methods class
+        Delegates unknown attributes and methods to the gate decomposer: the decomposer of the selected QPU on rank 0, the no-op stand-in on all other ranks.
 
         Parameters
         ----------
         name : str
-            Class name key
+            Name of the attribute or method (e.g. a gate method such as ``H`` or ``CX``, or ``instruction_list``).
         
         Returns
         -------
-        Callable
-            The method corresponding to the QPU name if it exists in the gate decomposition.
+        Any
+            The attribute of the gate decomposer. On ranks other than 0, ``instruction_list`` is empty and every other name returns a function that does nothing.
 
         Raises
         ------
         AttributeError
-            If the QPU name does not contain a gate decomposition. 
+            On rank 0, if the gate decomposer has no attribute of that name or no gate decomposition exists for the selected QPU. Never raised on other ranks.
         """
         if name is not None:
             return getattr(self._gate_decomposition, name)
@@ -224,8 +298,8 @@ class QuantumCircuitMPI:
         ----------
         noise_model : dict
             The raw, unprocessed noise model provided as a parsable dictionary.
-        qubit_list : str | list[int] | None
-            None, a list of physical qubits on the device or one of the allowed qubit interactions ("nearest_neighbour" or "all_to_all")
+        qubit_layout : str | list[int] | None
+            None (physical qubits 0 to num_qubits-1), a list of physical qubits on the device or one of the allowed qubit interactions ("nearest_neighbour" or "all_to_all") for the qubit layout optimizer.
         layout_opt_time_limit : float
             Maximum allocated time for qubit layout optimization.
         layout_opt_error_cutoff : float | dict | None
@@ -341,14 +415,27 @@ class QuantumCircuitMPI:
             append_to_circuit : bool = False
     ) -> None:
         """
-        Reads an OpenQASM 3.0 file and added the required instructions to build the quantum circuit.
+        Reads an OpenQASM 3.0 file and adds the required instructions to build the quantum circuit. Only rank 0 parses the file; on the other ranks the call does nothing (the instructions are broadcast in :meth:`execute`). The file must only use the basis gates of the selected QPU. Physical qubits ``$p`` in the file are mapped to the logical qubit ``qubit_layout.index(p)``.
 
         Parameters
         ----------
         file_path : str
             The path to the OpenQASM 3.0 file.
         append_to_circuit : bool (Optional)
-            A flag to determine whether add the imported circuit to the existing circuit or replace the existing circuit. (Defaults to True)
+            If True, the imported instructions are appended to the existing circuit. If False, the circuit must be empty. (Defaults to False)
+
+        Raises
+        ------
+        FileNotFoundError
+            If the file does not exist (rank 0).
+        TypeError
+            If append_to_circuit is not a boolean (rank 0).
+        NotAnEmptyCircuitError
+            If the circuit already contains instructions and append_to_circuit is False (rank 0).
+        ValueError
+            - If the file contains unsupported statements or gates outside the basis gates of the QPU (rank 0).
+            - If a physical qubit in the file is not part of qubit_layout (rank 0).
+            - If a gate or qubit coupler is not covered by the noise model, or a qubit index is out of range (rank 0).
         """
         container = self._gate_decomposition if self._gate_decomposition is not None else self
         if self._rank == 0:
@@ -364,6 +451,14 @@ class QuantumCircuitMPI:
             container.instruction_list = instruction_list
 
     def read_from_qiskit(self):
+        """
+        Placeholder for importing a qiskit quantum circuit. Not implemented yet.
+
+        Raises
+        ------
+        NotImplementedError
+            Always.
+        """
         raise NotImplementedError()
 
     def execute(
@@ -372,33 +467,35 @@ class QuantumCircuitMPI:
             num_trajectories : int = 100
     ) -> np.ndarray[np.float64]:
         """
-        Simulate the quantum circuit using the MCWF method in an MPI environment with each rank running a single trajectory utilizing multiple cores within the rank. The trajectory distribution within the ranks is performed automatically.
+        Simulate the quantum circuit using the MCWF method in an MPI environment. This is a collective call that all ranks must make with the same arguments. The circuit and the noise model are broadcast from rank 0, the trajectories are split evenly across the ranks, and each rank runs its share in groups using cores_per_rank threads. The results are summed on rank 0 and averaged over num_trajectories.
 
         Parameters
         ----------
         qubits : list[int] (Optional)
-            A list of qubit indices that are to measured (Default to None, in which case all qubits are measured)
+            A list of distinct qubit indices that are to be measured; the order of the list does not matter. (Defaults to None, in which case all qubits are measured)
         num_trajectories : int (Optional)
-            The number of Monte-Carlo trajectories to run. (Defaults to 100)
+            The total number of Monte-Carlo trajectories to run over all ranks, at most 65535. (Defaults to 100)
         
         Returns
         -------
-        np.ndarray[np.float64]
-            The final probabilities of the executed quantum circuit.
+        np.ndarray[np.float64] | None
+            On rank 0: the joint probability distribution of length 2**len(qubits) over the measured qubits in sorted order, big-endian (the lowest measured qubit index is the most significant bit), with the readout error applied. None on all other ranks.
 
         Raises
         ------
-        TypeError :
+        TypeError
             - qubits must be a list of integers
             - num_trajectories must be an integer.
         ValueError
-            - All measurable qubits must be in the range 1 to num_qubits.
+            - All measured qubits must be in the range 0 to num_qubits-1.
+            - qubits must not contain duplicates.
             - num_trajectories must be a positive integer.
+            - num_trajectories must not exceed 65535.
 
-        Warnings
-        --------
+        Warns
+        -----
         UserWarning
-            num_trajectories is too low
+            num_trajectories is lower than 50.
         """
         if qubits is None:
             qubits = list(range(self.num_qubits))
@@ -442,6 +539,6 @@ class QuantumCircuitMPI:
 
     def finalize_mpi(self) -> None:
         """
-        Method to terminate MPI Ranks
+        Finalizes MPI (barrier on all ranks, then MPI_Finalize; repeated calls do nothing). Must be called on all ranks at the end of the script.
         """
         simulator.finalize_mpi()

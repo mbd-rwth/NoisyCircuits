@@ -2,6 +2,12 @@
 
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
+"""
+Helper functions for the simulators: marginal probabilities, conversion of two-qubit matrices, the numba kernels used by the Monte-Carlo wavefunction (MCWF) solvers of the qiskit, qulacs and pennylane backends to compute Kraus operator probabilities and apply Kraus operators to a statevector, and the application of readout errors.
+
+Bit convention: statevectors and probability vectors are little-endian, i.e. qubit q is bit q of the index (qubit 0 is the least significant bit).
+"""
+
 import numpy as np
 from numba import njit
 import measurement_error_applicator
@@ -13,17 +19,17 @@ def compute_marginal_probs(full_system_probs:np.ndarray[np.float64],
     """
     Function to compute the marginal probabilities by tracing out specified qubits.
 
-    Parameters:
-    -----------
+    Parameters
+    ----------
     full_system_probs : np.ndarray[np.float64]
-        Full system probability distribution.
+        Full system probability distribution of length 2**n, little-endian (qubit q is bit q of the index).
     trace_qubits : list[int]
         List of qubits to be traced out.
 
-    Returns:
-    --------
+    Returns
+    -------
     np.ndarray[np.float64]
-        Marginal probability distribution after tracing out specified qubits.
+        Marginal probability distribution (C-contiguous float64) after tracing out specified qubits, little-endian over the remaining qubits in ascending order.
     """
     n = int(np.log2(full_system_probs.shape[0]))
     probs_tensor = full_system_probs.reshape([2] * n)
@@ -37,15 +43,17 @@ def convert_matrix_to_little_endian(matrix_list:list[np.ndarray[np.complex128]])
     """
     Converts the two-qubit matrices from big endian to little endian format.
 
-    Parameters:
-    -----------
-    matrix_list :  list[np.ndarray[np.complex128]]
-         The list of input matrices in big endian format.
+    Rows and columns are permuted with (0, 2, 1, 3): in the input the first qubit of the pair is the most significant bit of the matrix index, in the output it is the least significant bit. The input matrices are not modified.
 
-    Returns:
+    Parameters
+    ----------
+    matrix_list : list[np.ndarray[np.complex128]]
+        The list of input 4x4 matrices in big endian format.
+
+    Returns
     -------
     list[np.ndarray[np.complex128]]
-        The list of output matrices in little endian format.
+        The list of new output matrices in little endian format.
     """
     perm = np.array([0, 2, 1, 3])
     n = matrix_list[0].shape[0]
@@ -65,21 +73,21 @@ def get_single_qubit_noise_probability(
                                 q:int
                             )->float:
     """
-    Function to get the updated state of the qubit system after applying a single qubit noise operator.
+    Function to compute the probability of a single qubit Kraus operator for the current statevector. The state is not modified.
 
     Parameters
     ----------
     gate_op : np.ndarray[np.complex128]
-        The noise operator to be applied to the qubit system.
+        The 2x2 Kraus operator K.
     state : np.ndarray[np.complex128]
-        The current state of the qubit system.
+        The current statevector of the qubit system (little-endian, length a power of 2).
     q : int
         The qubit to which the noise operator is applied.
 
     Returns
     -------
     float
-        The probability of occurance for a Kraus Operator for the statevector - p = ⟨ψ|K|ψ⟩
+        The probability of occurrence of the Kraus operator for the statevector, p = ⟨ψ|K†K|ψ⟩.
     """
     dim = 1 << int(np.log2(state.size))
     stride = 1 << q
@@ -99,12 +107,12 @@ def compute_trajectory_probs_single(
                                 qubit:int
                             )->np.ndarray[np.float64]:
     """
-    Function to compute the probabilities of the noise operators for a single qubit gate.
+    Function to compute the probabilities of the noise operators for a single qubit gate, p_i = ⟨ψ|K_i†K_i|ψ⟩.
 
     Parameters
     ----------
     ops : list[np.ndarray[np.complex128]]
-        List of noise operators for the single qubit gate.
+        List of 2x2 Kraus operators for the single qubit gate.
     state : np.ndarray[np.complex128]
         The current state of the qubit system after applying the gate.
     qubit : int
@@ -128,23 +136,23 @@ def get_two_qubit_noise_probability(
                                 q2:int
                             )->float:
     """
-    Function to get the updated state of the qubit system for a two qubit noise operator.
+    Function to compute the probability of a two qubit Kraus operator for the current statevector. The state is not modified.
 
     Parameters
     ----------
     gate_op : np.ndarray[np.complex128]
-        The noise operator to be applied to the qubit system.
+        The 4x4 Kraus operator K. Its index is 2*b(q2) + b(q1), i.e. q1 is the least significant bit.
     state : np.ndarray[np.complex128]
-        The current state of the qubit system.
+        The current statevector of the qubit system (little-endian, length a power of 2).
     q1 : int
-        The first qubit to which the noise operator is applied.
+        The first qubit to which the noise operator is applied (least significant bit of the operator).
     q2 : int
-        The second qubit to which the noise operator is applied.
-    
+        The second qubit to which the noise operator is applied (most significant bit of the operator).
+
     Returns
     -------
     float
-        The probability of occurance for a Kraus Operator for the statevector - p = ⟨ψ|K|ψ⟩
+        The probability of occurrence of the Kraus operator for the statevector, p = ⟨ψ|K†K|ψ⟩.
     """
     probability = 0.0
     dim = 1 << int(np.log2(state.size))
@@ -176,12 +184,12 @@ def compute_trajectory_probs_two_q(ops:list[np.ndarray[np.complex128]],
                                    qubits:list[int]
                                    )->np.ndarray[np.float64]:
     """
-    Function to compute the probabilities of the noise operators for a two qubit gate.
+    Function to compute the probabilities of the noise operators for a two qubit gate, p_i = ⟨ψ|K_i†K_i|ψ⟩.
 
     Parameters
     ----------
     ops : list[np.ndarray[np.complex128]]
-        List of noise operators for the two qubit gate.
+        List of 4x4 Kraus operators for the two qubit gate, with qubits[0] as the least significant bit of the operator index.
     state : np.ndarray[np.complex128]
         The current state of the qubit system after applying the gate.
     qubits : list[int]
@@ -203,12 +211,12 @@ def update_state_inplace_1q(op:np.ndarray[np.complex128],
                             q:int
                             )->None:
     """
-    Function that applies the single qubit noise operator the statevector inplace.
+    Function that applies the single qubit noise operator to the statevector in place (without renormalisation).
 
     Parameters
     ----------
     op : np.ndarray[np.complex128]
-        The noise operator to be applied.
+        The 2x2 noise operator to be applied.
     state : np.ndarray[np.complex128]
         The current state of the qubit system.
     q : int
@@ -235,18 +243,18 @@ def update_state_inplace_2q(op:np.ndarray[np.complex128],
                             q2:int
                             )->None:
     """
-    Function that applies the two qubit noise operator to the statevector inplace.
+    Function that applies the two qubit noise operator to the statevector in place (without renormalisation).
 
     Parameters
     ----------
     op : np.ndarray[np.complex128]
-        The noise operator to be applied.
+        The 4x4 noise operator to be applied. Its index is 2*b(q2) + b(q1), i.e. q1 is the least significant bit.
     state : np.ndarray[np.complex128]
         The current state of the qubit system.
     q1 : int
-        The first qubit to which the noise operator is applied to.
+        The first qubit to which the noise operator is applied (least significant bit of the operator).
     q2 : int
-        The second qubit to which the noise operator is applied to.
+        The second qubit to which the noise operator is applied (most significant bit of the operator).
     
     Returns
     -------
@@ -283,18 +291,24 @@ def convert_state_endianess(
                             itemsize:int=8
                         ) -> None:
     """
-    Function that converts the endianess of the statevector (from little to big or big to little) inplace.
+    Function that reverses, in place, the order of the elements inside each complete block of itemsize consecutive elements of psi (a trailing incomplete block is left unchanged).
+
+    Applied to a byte view of a statevector (``psi.view(np.uint8)``) with itemsize = 8, this swaps the machine byte order (endianness) of every float64, i.e. of the real and imaginary parts of each complex128 amplitude. It does not change the qubit order of the statevector. Not used inside NoisyCircuits.
 
     Parameters
     ----------
-    psi : np.ndarray[np.complex128]
-        Statevector of the quantum circuit.
+    psi : np.ndarray
+        Array to be modified in place, normally a np.uint8 view of the statevector.
     itemsize : int (Optional)
-        Byte size of the numeric value. (Defaults to 8 -- np.float64/np.complex128)
+        Size of a block in elements of psi (bytes for a np.uint8 view). (Defaults to 8 -- np.float64 and the two components of np.complex128)
+
+    Returns
+    -------
+    None
 
     Notes
     -----
-    The value of itemsize = 8 works for np.complex128 datatype because the complex128 is defined by two adjacent blocks of 8 byte float64 objects. Using this, we can swap inplace both memory-blocks (containing the real and imaginary components) in 1 go.
+    Called directly on a np.complex128 array, the function reverses the order of the amplitudes inside each block of itemsize amplitudes, which is neither a byte-order nor a qubit-order conversion.
     """
     n = psi.shape[0] / itemsize
     for i in range(n):
@@ -318,25 +332,25 @@ def apply_readout_error(
     Parameters
     ----------
     prob : np.ndarray[np.float64]
-        1D array of probabilities after noise-aware simulation
+        1D C-contiguous float64 array of 2**len(qubits) probabilities after noise-aware simulation, little-endian over the sorted measured qubits (the smallest measured qubit is the least significant bit). It is modified in place. Other dtypes or non-contiguous arrays are not updated correctly (e.g. a float32 array is returned unchanged).
     measurement_error : dict
-        Dictionary containing the stochastic measurement error matrices for each qubit in the system
+        Dictionary mapping each qubit to its 2x2 stochastic measurement error matrix M, with M[i, j] the probability of reading i when the qubit is in state j. It must contain every measured qubit.
     qubits : list[int]
-        List of qubits that are measured
+        List of qubits that are measured (any order; they are sorted internally).
     num_threads : int
         Number of OpenMP threads for the measurement error application.
 
     Returns
     -------
     np.ndarray[np.float64]
-        Updated probabilities post measurement error application.
+        The same array as prob, updated in place with the measurement error applied.
 
     Raises
     ------
+    KeyError
+        If a measured qubit has no entry in measurement_error.
     ValueError (Raised from C++ execution)
-        - Number of entries in the prob is not 2^m where m is the number of measured qubits
-        - The number of error matrices in the measurement error dictionary is less than the number of measured qubits
-        - The indices of the measured qubits are out of bounds.
+        If the number of entries in prob is not 2^m where m is the number of measured qubits.
     """
     measurement_error_structured = {
         i : measurement_error[q] for i, q in enumerate(sorted(qubits))

@@ -27,3 +27,59 @@ NoisyCircuits.utils.Decomposition module
    :members:
    :undoc-members:
    :show-inheritance:
+
+NoisyCircuits.utils.EagleDecomposition module
+---------------------------------------------
+
+.. automodule:: NoisyCircuits.utils.EagleDecomposition
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.GateSet module
+----------------------------------
+
+.. automodule:: NoisyCircuits.utils.GateSet
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.HelperFunctions module
+------------------------------------------
+
+.. automodule:: NoisyCircuits.utils.HelperFunctions
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.HeronDecomposition module
+---------------------------------------------
+
+.. automodule:: NoisyCircuits.utils.HeronDecomposition
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.OpenQasmParser module
+-----------------------------------------
+
+.. automodule:: NoisyCircuits.utils.OpenQasmParser
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.QubitOptimizer module
+-----------------------------------------
+
+.. automodule:: NoisyCircuits.utils.QubitOptimizer
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+NoisyCircuits.utils.SwapSequence module
+---------------------------------------
+
+.. automodule:: NoisyCircuits.utils.SwapSequence
+   :members:
+   :undoc-members:
+   :show-inheritance:

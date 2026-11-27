@@ -28,7 +28,8 @@
 namespace py = pybind11;
 
 /**
- * Struct necessary to store information on 2 Qubit Noise operators.
+ * Hash functor for std::pair<int, int> keys, used for the qubit pairs (q1, q2) in noise_map2q. Combines the hashes of both entries,
+ * so (q1, q2) and (q2, q1) are different keys.
  */
 struct pair_hash{
     std::size_t operator()(const std::pair<int, int>& p) const noexcept {
@@ -38,20 +39,25 @@ struct pair_hash{
     }
 };
 
+// Double precision complex number (one amplitude or matrix entry)
 using complex128 = std::complex<double>;
-// Confusing name --> Needs a name change and will be corrected later.
+// Read-only unsigned int, used for thread counts, trajectory counts and seeds (confusing name, to be renamed later)
 using cuint = const unsigned int;
+// Dense complex matrix stored as a vector of rows
 using matrix = std::vector<std::vector<complex128>>;
+// Dense real matrix stored as a vector of rows (measurement error matrices)
 using real_matrix = std::vector<std::vector<double>>;
+// Single qubit noise of one qubit: gate name -> Kraus operators (parse_single_qubit_noise returns one map per qubit)
 using noise_map = std::unordered_map<std::string, std::vector<matrix>>;
+// Two qubit noise: gate name -> qubit pair (q1, q2) -> Kraus operators
 using noise_map2q = std::unordered_map<std::string, std::unordered_map<std::pair<int, int>, std::vector<matrix>, pair_hash>>;
 
 /**
- * Struct for holding information regarding the quantum circuit.
+ * Struct that holds one instruction (gate) of the quantum circuit, as parsed from the python instruction list.
  */
 struct ItemEntry{
-    std::string gate_name;
-    std::vector<std::size_t> qubits;
-    double params;
-    matrix unitary_matrix;
+    std::string gate_name;              // Name of the gate ("x", "rz", "cx", ..., "unitary")
+    std::vector<std::size_t> qubits;    // Qubit indices; reversed for "unitary", so that qubits[b] belongs to bit b of the matrix index (first listed qubit = most significant bit)
+    double params;                      // Gate parameter (angle), ignored by gates without a parameter; -1.0 for "unitary"
+    matrix unitary_matrix;              // Matrix of a "unitary" instruction, empty for all other gates
 };

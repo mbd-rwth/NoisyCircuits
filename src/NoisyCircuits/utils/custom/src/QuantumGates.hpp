@@ -12,12 +12,34 @@
 #pragma once
 #include "TypeDefs.hpp"
 
-// Set the minimum number of amplitude pairs before allowing parallel execution.
+// Minimum number of independent loop items (amplitude pairs, quads or groups) before a loop runs in parallel; loops over single
+// amplitudes use 2 * MIN_PARALLEL_GROUPS.
 constexpr std::size_t MIN_PARALLEL_GROUPS = std::size_t{1} << 14;
 
 // --------------------------------------------------------------------------------------------------------------------------------------
-// Define cell kernels for loop vectorization for singe and two qubit gates 
+// Loop drivers for the single and two qubit gate kernels: they split the work among threads and vectorize runs of consecutive indices
 // --------------------------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Function that applies a kernel to every amplitude pair (i, i + stride) of the statevector, where i has the bit of the target qubit
+ * (stride = 2^q) equal to 0. The dim / 2 pairs are split evenly into contiguous ranges among the threads (in parallel only if there are
+ * at least MIN_PARALLEL_GROUPS pairs). For stride >= 4, runs of consecutive pairs map to consecutive indices and are vectorized.
+ *
+ * Inputs:
+ *      state : complex128*
+ *          Pointer to the statevector
+ *      dim : const std::size_t
+ *          Length of the statevector
+ *      stride : const std::size_t
+ *          2^q for the target qubit q
+ *      thread_count : const unsigned int
+ *          Number of threads to distribute the computation
+ *      kernel : Kernel
+ *          Callable kernel(state, i, j) applied to every pair, with j = i + stride
+ *
+ * Returns:
+ *      None
+ */
 template <typename Kernel>
 static inline void for_each_pair(complex128* __restrict__ state, const std::size_t dim, const std::size_t stride, cuint thread_count, Kernel kernel){
     const std::size_t pairs = dim >> 1;
@@ -48,6 +70,29 @@ static inline void for_each_pair(complex128* __restrict__ state, const std::size
     }
 }
 
+/**
+ * Function that applies a kernel to every group of four amplitudes (i, i + s1, i + s2, i + s1 + s2) of the statevector, where i has the
+ * bits of both qubits equal to 0. The kernel receives only the base index i and addresses the four amplitudes itself. The dim / 4 groups
+ * are split evenly into contiguous ranges among the threads (in parallel only if there are at least MIN_PARALLEL_GROUPS groups). If the
+ * smaller stride is at least 4, runs of consecutive groups map to consecutive indices and are vectorized.
+ *
+ * Inputs:
+ *      state : complex128*
+ *          Pointer to the statevector
+ *      dim : const std::size_t
+ *          Length of the statevector
+ *      s1 : const std::size_t
+ *          2^q1 for qubit q1
+ *      s2 : const std::size_t
+ *          2^q2 for qubit q2 (q2 != q1, in any order)
+ *      thread_count : const unsigned int
+ *          Number of threads to distribute the computation
+ *      kernel : Kernel
+ *          Callable kernel(state, i) applied to the base index i of every group
+ *
+ * Returns:
+ *      None
+ */
 template <typename Kernel>
 static inline void for_each_quad(complex128* __restrict__ state, const std::size_t dim, const std::size_t s1, const std::size_t s2, cuint thread_count, Kernel kernel){
     const std::size_t quads = dim >> 2;
@@ -519,29 +564,34 @@ static inline void apply_SWAP_gate(complex128* __restrict__ state, const std::si
 // Code Section for Applying Arbitrary Quantum Unitary Gates
 // --------------------------------------------------------------------------------------------------------------------------------------
 //
-// An arbitrary unitary is classified with exact tests (as the identity test before) and applied with the cheapest kernel that computes
-// the same matrix-vector product:
-//   * diagonal     -> phases only. Bits the phases do not depend on are dropped, and bits on which all phases != 1 agree act as controls,
-//                     so P, CP, CZ, CCZ, ... only touch the amplitudes whose phase changes (apply_diagonal_matrix)
-//   * controlled   -> bits on which the unitary acts as the identity for one value and does not mix the values are controls; the gate only
-//                     acts on the selected subspace (CX, CCX, CRX, CSWAP, controlled 2-qubit gates, ...)
-//   * permutation  -> X and SWAP patterns exchange amplitudes without arithmetic
-//   * otherwise    -> dense application on 1, 2, 3, 4 or more target qubits
+// An arbitrary unitary is classified with exact (==) tests on its entries and applied with the cheapest kernel that computes the same
+// matrix-vector product (apply_unitary_gate):
+//   * diagonal     -> phases only (apply_diagonal_matrix), which also covers the identity (nothing is done) and a global phase. Bits the
+//                     phases do not depend on are skipped, and bits on which all phases != 1 agree act as controls, so P, CP, CZ, CCZ, ...
+//                     only touch the amplitudes whose phase changes
+//   * controlled   -> searched only for at most MAX_CONTROL_SEARCH_QUBITS targets: bits on which the unitary does not mix the two values and
+//                     acts as the identity for one value are controls. They are exploited only when at most 2 targets remain; the gate then
+//                     acts only on the selected subspace (CX, CCX, CRX, CSWAP, controlled 2-qubit gates, ...)
+//   * exchange     -> X on 1 remaining target or SWAP on 2 remaining targets, with or without controls, exchange amplitudes without
+//                     arithmetic
+//   * otherwise    -> dense application on the 1 or 2 remaining targets (with or without controls), or of the full matrix on 3, 4 or more
+//                     targets (controls found there are not exploited)
 // Bit b of a row/column index of U belongs to target_qubits[b].
 
 // Largest number of target qubits for which control qubits are searched (cost O(k^2 4^k) per call)
 constexpr std::size_t MAX_CONTROL_SEARCH_QUBITS = 6;
 
 /**
- * Function that insert a zero bit at each of the bit positions given by the index
+ * Function that inserts a zero bit at each of the bit positions in sorted_targets, from the lowest to the highest. The positions refer to
+ * the result, so they must be given in ascending order. Maps a group index to the first amplitude index of the group.
  *
  * Inputs:
  *      index : std::size_t
  *          Index into which the zero bits are inserted
  *      sorted_targets : const std::size_t*
  *          Pointer to the bit positions at which to insert the zero bits, given in ascending order
- *      num_targets : const std::size_t
- *          Total number of bit positions (number of qubits in the system)
+ *      num_qubits : const std::size_t
+ *          Number of bit positions in sorted_targets (number of inserted zero bits)
  *
  * Returns:
  *      std::size_t
@@ -556,8 +606,11 @@ static inline std::size_t insert_zero_bits(std::size_t index, const std::size_t*
 }
 
 /**
- * Function that applies a kernel to every amplitude index whose bits at the fixed positions equal a given pattern. Consecutive groups
- * map to consecutive indices in runs of the lowest fixed stride, which are vectorized when the stride is at least 4.
+ * Function that applies a kernel to every amplitude index whose bits at the fixed positions equal a given pattern (one index per group,
+ * dim / 2^num_fixed groups). The groups are split evenly into contiguous ranges among the threads (in parallel only if there are at least
+ * MIN_PARALLEL_GROUPS groups). If the lowest fixed bit position is at least 2, consecutive groups map to consecutive indices in runs of
+ * 2^(lowest fixed bit position), which are vectorized. If it is 0 or 1, consecutive groups map to single (position 0) or paired
+ * (position 1) indices with a constant stride over the lowest block of adjacent fixed bits, and these strided runs are vectorized.
  *
  * Inputs:
  *      state : complex128*
@@ -657,7 +710,10 @@ static inline void scale_state(complex128* __restrict__ state, const std::size_t
 }
 
 /**
- * Function that applies a diagonal unitary matrix to a given state inplace. Only the amplitudes whose phase differs from 1 are touched.
+ * Function that applies a diagonal unitary matrix to a given state inplace. Target bits the phases do not depend on are skipped; if the
+ * phases do not depend on any bit, the state is multiplied by the common phase (nothing is done for the identity). Bits on which all
+ * phases != 1 agree act as controls, so only the amplitudes of that control subspace are visited, and each of them is multiplied by its
+ * phase (which can still be 1 for some of them).
  *
  * Inputs:
  *      state : complex128*
@@ -665,8 +721,8 @@ static inline void scale_state(complex128* __restrict__ state, const std::size_t
  *      dim : const std::size_t
  *          Length of the statevector
  *      U : const matrix&
- *          Reference to the diagonal unitary matrix
- *      target_qubits : std::vector<std::size_t>&
+ *          Reference to the diagonal unitary matrix (only the diagonal is read), bit b of its index belongs to target_qubits[b]
+ *      target_qubits : const std::vector<std::size_t>&
  *          Reference to the vector containing the indices of the target qubits
  *      thread_count : const unsigned int
  *          Number of threads to use for parallelization
@@ -808,13 +864,19 @@ struct DenseQuadCoefficients{
  * Function that applies a dense 4x4 matrix to T consecutive groups starting at p. Real and imaginary parts are split into tiles, so the
  * products vectorize over the groups without shuffles.
  * 
+ * Template parameters:
+ *      T : std::size_t
+ *          Number of consecutive groups in the tile (apply_dense_quad uses 8 and 4)
+ * 
  * Inputs:
  *      p : complex128*
  *          Pointer to the first amplitude of the first group
  *      offsets : const std::size_t*
  *          Offsets (0, o1, o2, o1 + o2) of the four amplitudes of a group
- *      ur, ui : const double*
- *          Real and imaginary parts of the matrix in row-major order
+ *      ur : const double*
+ *          Real parts of the matrix in row-major order
+ *      ui : const double*
+ *          Imaginary parts of the matrix in row-major order
  * 
  * Returns:
  *      None
@@ -860,8 +922,10 @@ static inline void apply_dense_quad_tile(complex128* __restrict__ p, const std::
  *          Length of the statevector
  *      V : const complex128*
  *          Pointer to the 4x4 matrix in row-major order (bit 0 of the index belongs to o1, bit 1 to o2)
- *      o1, o2 : const std::size_t
- *          Strides of the two target qubits
+ *      o1 : const std::size_t
+ *          Stride of the target qubit of bit 0 of the matrix index
+ *      o2 : const std::size_t
+ *          Stride of the target qubit of bit 1 of the matrix index
  *      sorted_fixed : const std::size_t*
  *          Pointer to the fixed bit positions (targets and controls) in ascending order
  *      num_fixed : const std::size_t
@@ -974,8 +1038,10 @@ static inline void apply_dense_pair(complex128* __restrict__ state, const std::s
  *          Pointer to the statevector
  *      dim : const std::size_t
  *          Length of the statevector
- *      o1, o2 : const std::size_t
- *          Offsets of the exchanged amplitudes within a group
+ *      o1 : const std::size_t
+ *          Offset of the first exchanged amplitude within a group (0 for X, stride of the first target for SWAP)
+ *      o2 : const std::size_t
+ *          Offset of the second exchanged amplitude within a group (stride of the target for X, of the second target for SWAP)
  *      sorted_fixed : const std::size_t*
  *          Pointer to the fixed bit positions (targets and controls) in ascending order
  *      num_fixed : const std::size_t
@@ -1063,13 +1129,17 @@ static inline std::vector<complex128> restrict_to_bit(const std::vector<complex1
 }
 
 /**
- * Function that applies a dense unitary operator on a fixed numbber of qubits and updates the state inplace
+ * Function that applies a dense unitary operator on a fixed number of qubits and updates the state inplace
+ *
+ * Template parameters:
+ *      K : std::size_t
+ *          Number of target qubits (apply_unitary_gate uses 3 and 4); U is 2^K x 2^K and target_qubits holds K entries
  *
  * Inputs:
  *      state : complex128*
  *          Pointer to the statevector
  *      dim : const std::size_t
- *          Lenght of the statevector
+ *          Length of the statevector
  *      U : const matrix&
  *          Reference to the dense unitary matrix
  *      target_qubits : const std::vector<std::size_t>&
@@ -1185,7 +1255,8 @@ static inline void apply_dense_unitary_generic(complex128* __restrict__ state, c
 }
 
 /**
- * Function that applies an arbitrary unitary operator and updates the state inplace
+ * Function that applies an arbitrary unitary operator and updates the state inplace, with the kernel chosen as described at the start
+ * of this code section
  *
  * Inputs:
  *      state : complex128*

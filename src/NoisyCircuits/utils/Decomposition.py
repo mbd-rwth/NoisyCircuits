@@ -3,14 +3,16 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module provides the skeleton for users/developers to add custom decompositions for the different gates. This module only contains abstract classes and methods, providing error handling to the specific backend decomposition classes.
+This module provides the abstract base class for gate decompositions. A decomposition translates the gates of the circuit-building API (``RZ``, ``CX``, ``SWAP``, ``apply_unitary``, ...) into the basis gates of one QPU and records them in its ``instruction_list``. The base class only validates the arguments; the QPU-specific subclasses (``HeronDecomposition``, ``EagleDecomposition`` or a user-defined class) emit the instructions.
+
+A subclass is selected through the ``"gate_decomposition"`` entry of the basis gate set (see ``NoisyCircuits.utils.GateSet``) and is instantiated when a QuantumCircuit is constructed. The contract a subclass has to follow is described in the Notes of `Decomposition`.
 
 This module includes the following classes:
 
-- `Decomposition` - Abstract class that acts as a template to the specific QPU decompositions.
-- `ShapeMismatchError` - Execption handling for errors in dimensionality mismatch to the size of the unitary matrix to the applied qubits.
-- `NonSquareMatrixError` - Execption handling for errors where the unitary matrix is not of size (N,N)
-- `NonUnitaryMatrixError` - Execption handling for errors where the input matrix is not a unitary matrix.
+- `Decomposition` - Abstract base class for the QPU-specific decompositions.
+- `ShapeMismatchError` - Exception raised when the size of a unitary matrix does not match the number of qubits it is applied to.
+- `NonSquareMatrixError` - Exception raised when a unitary matrix is not square.
+- `NonUnitaryMatrixError` - Exception raised when a matrix is not unitary.
 """
 
 from abc import ABC, abstractmethod
@@ -18,15 +20,15 @@ import numpy as np
 
 
 class ShapeMismatchError(Exception):
-    """Exception raised for errors in the shape of input arrays."""
+    """Exception raised by `Decomposition.apply_unitary` when the matrix is not of size (2**len(qubits), 2**len(qubits))."""
     pass
 
 class NonSquareMatrixError(Exception):
-    """Exception raised for errors in the shape of input arrays."""
+    """Exception raised by `Decomposition.apply_unitary` when the matrix is not square."""
     pass
 
 class NonUnitaryMatrixError(Exception):
-    """Exception raised for errors in the shape of input arrays."""
+    """Exception raised by `Decomposition.apply_unitary` when U†U is not close to the identity (``numpy.allclose`` with default tolerances)."""
     pass
 
 
@@ -38,6 +40,16 @@ class Decomposition(ABC):
     ----------
     num_qubits : int
         The number of qubits in the quantum circuit.
+
+    Notes
+    -----
+    Contract for subclasses (see ``HeronDecomposition`` and ``EagleDecomposition``):
+
+    - The constructor is called by QuantumCircuit with the keyword arguments ``num_qubits``, ``connectivity`` (undirected adjacency ``{q: [neighbours]}``), ``qubit_map`` (list of the native directed couplings ``(q0, q1)``) and ``use_fractional`` (bool), all qubit indices being logical indices 0 to num_qubits - 1. A subclass has to accept all four, even if it ignores some.
+    - A subclass defines the attribute ``instruction_list`` (initially empty) and implements every abstract method. Each override calls the base method as a validation hook, ``if super().RZ(theta=theta, qubit=qubit): ...``; the base method raises on invalid arguments and returns True otherwise. The overrides themselves return None.
+    - Each override appends basis-gate instructions to ``instruction_list``. Entries have the form ``[name, [q, q], param]`` for single-qubit gates (the qubit is repeated; ``param`` is 0 for gates without parameter), ``[name, [q0, q1], param]`` for two-qubit gates and ``["unitary", qubits, matrix]`` for `apply_unitary`. ``name`` must be one of the basis gates of the QPU.
+
+    Convention of the two-qubit gate matrices given in the method docstrings: the first qubit argument (``q_0``, e.g. ``control``) is the most significant bit of the matrix index.
     """
     def __init__(self,
                  num_qubits:int)->None:
@@ -67,6 +79,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -101,6 +118,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -132,6 +154,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -165,6 +192,11 @@ class Decomposition(ABC):
             The control qubit.
         target : int
             The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
 
         Raises
         ------
@@ -202,6 +234,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -232,12 +269,17 @@ class Decomposition(ABC):
             -i\sin(\theta/2) & \cos(\theta/2)
             \end{pmatrix}
 
-        Paramters
+        Parameters
         ----------
         theta : int | float
             The rotation angle.
         qubit : int
             The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
 
         Raises
         ------
@@ -273,6 +315,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -304,6 +351,11 @@ class Decomposition(ABC):
         qubit : int
             The target qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -334,6 +386,11 @@ class Decomposition(ABC):
         ----------
         qubit : int
             The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
 
         Raises
         ------
@@ -370,6 +427,11 @@ class Decomposition(ABC):
             The control qubit.
         target : int
             The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
 
         Raises
         ------
@@ -409,6 +471,11 @@ class Decomposition(ABC):
         target : int
             The target qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -446,6 +513,11 @@ class Decomposition(ABC):
             The control qubit.
         target : int
             The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
 
         Raises
         ------
@@ -485,8 +557,13 @@ class Decomposition(ABC):
         qubit2 : int
             The second qubit.
 
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
-        ------            
+        ------
         TypeError
             If qubit1/qubit2 is not an integer.
         ValueError
@@ -526,6 +603,11 @@ class Decomposition(ABC):
         target : int
             The target qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -560,15 +642,27 @@ class Decomposition(ABC):
             0 & 0 & 0 & \exp(i\theta/2)
             \end{pmatrix}
 
-        Args:
-            theta (int | float): The rotation angle.
-            control (int): The control qubit.
-            target (int): The target qubit.
-        
-        Raises:
-            TypeError: If theta is not an integer or float.
-            TypeError: If control/target is not an integer.
-            ValueError: If the control/target is out of range.
+        Parameters
+        ----------
+        theta : int | float
+            The rotation angle.
+        control : int
+            The control qubit.
+        target : int
+            The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
+        Raises
+        ------
+        TypeError
+            - If theta is not an integer or float.
+            - If control/target is not an integer.
+        ValueError
+            If the control/target is out of range.
         """
         if not isinstance(theta, (int, float)):
             raise TypeError("The angle theta must be an integer or float.")
@@ -592,19 +686,31 @@ class Decomposition(ABC):
             CRY(\theta, q_0, q_1) = \begin{pmatrix}
             1 & 0 & 0 & 0 \\
             0 & 1 & 0 & 0 \\
-            0 & 0 & \cos(\theta/2) & \sin(\theta/2) \\
+            0 & 0 & \cos(\theta/2) & -\sin(\theta/2) \\
             0 & 0 & \sin(\theta/2) & \cos(\theta/2)
             \end{pmatrix}
 
-        Args:
-            theta (int | float): The rotation angle.
-            control (int): The control qubit.
-            target (int): The target qubit.
-        
-        Raises:
-            TypeError: If theta is not an integer or float.
-            TypeError: If control/target is not an integer.
-            ValueError: If the control/target is out of range.
+        Parameters
+        ----------
+        theta : int | float
+            The rotation angle.
+        control : int
+            The control qubit.
+        target : int
+            The target qubit.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
+        Raises
+        ------
+        TypeError
+            - If theta is not an integer or float.
+            - If control/target is not an integer.
+        ValueError
+            If the control/target is out of range.
         """
         if not isinstance(theta, (int, float)):
             raise TypeError("The angle theta must be an integer or float.")
@@ -641,6 +747,11 @@ class Decomposition(ABC):
         qubit2 : int
             The second qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -684,6 +795,11 @@ class Decomposition(ABC):
         qubit2 : int
             The second qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -727,6 +843,11 @@ class Decomposition(ABC):
         qubit2 : int
             The second qubit.
         
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -750,15 +871,20 @@ class Decomposition(ABC):
               qubit1:int,
               qubit2:int):
         """
-        Applies the SWAP decomposition to the circuit for every SWAP call.
+        Applies the native SWAP primitive between two coupled qubits, i.e. the SWAP built from the QPU's basis gates without any routing (e.g. three CZ on Heron, three ECR on Eagle). Subclasses use it to implement `SWAP` and to route two-qubit gates between qubits that are not coupled.
 
         Parameters
         ----------
         qubit1 : int
             The first qubit.
         qubit2 : int
-            The second qubit.
-        
+            The second qubit, coupled to qubit1 in the connectivity.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -781,13 +907,20 @@ class Decomposition(ABC):
         """
         Applies a unitary operation to the specified qubits.
 
+        The matrix is not decomposed into basis gates and no routing is applied: subclasses append it as a single ``["unitary", qubits, unitary_matrix]`` instruction. The first listed qubit is the most significant bit of the matrix index.
+
         Parameters
         ----------
         unitary_matrix : np.ndarray[np.complex128 | np.float64]
-            The unitary matrix to apply.
+            The unitary matrix to apply, a 2-D array of shape (2**len(qubits), 2**len(qubits)).
         qubits : list[int]
-            The list of qubits to which the unitary matrix will be applied.
-        
+            The list of qubits to which the unitary matrix will be applied. qubits[0] is the most significant bit of the matrix index.
+
+        Returns
+        -------
+        bool
+            True if the arguments are valid (invalid arguments raise instead). Subclasses use the base method as a validation hook; their overrides return None.
+
         Raises
         ------
         TypeError
@@ -795,12 +928,14 @@ class Decomposition(ABC):
             - If any qubit in the qubits list is not an integer or if qubits is not a list.
         ValueError
             If any qubit in the qubits list is out of range.
+        IndexError
+            If unitary_matrix is a 1-D array.
         NonSquareMatrixError
             If the unitary matrix is not square.
         ShapeMismatchError
-            If the shape of the unitary matrix does not match the state of the qubits for the provided number of qubits.
+            If the size of the unitary matrix is not 2**len(qubits).
         NonUnitaryMatrixError
-            If the matrix is not unitary. 
+            If the matrix is not unitary.
         """
         if not isinstance(unitary_matrix, np.ndarray):
             raise TypeError("The unitary_matrix must be a numpy ndarray.")

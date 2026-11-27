@@ -3,9 +3,9 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module is responsible for running the MCWF simulations in parallel for noisy quantum circuit simulations using the custom C++ simulation backend. It is not meant to be called independently by a user but instead to be used as a helper module within the QuantumCircuit module to perform MCWF trajectory simulations in a parallel environment. The parallel environment is available for both shared memory as well as distributed memory systems. 
+This module is responsible for running the MCWF simulations in parallel for noisy quantum circuit simulations using the custom C++ simulation backend. It is not meant to be called independently by a user but instead to be used as a helper module within the QuantumCircuit module to perform MCWF trajectory simulations in a shared memory environment. Distributed memory (MPI) runs are handled by the QuantumCircuitMPI module, not by this module.
 
-The shared memory parallel execution runs a single trajectory per core and does not a single trajectory across multiple cores. The class RemoteExecutor is used to run the simulations in parallel on a shared memory system. Unlike the case with pennylane/qiskit/qulacs solvers, this does not use Ray but instead relies on OpenMP for parallelization and is directly integrated into the C++ simulation backend. The class name is unchanged from the other backend in order to maintain a consistent interface for the QuantumCircuit module.
+The class RemoteExecutor calls the C++ simulation backend, which distributes the trajectories over OpenMP threads. The threads are split into groups and each group evolves one trajectory at a time; the group size is chosen from the L3 cache size, the number of qubits and the number of threads, so a trajectory can run on one or on several threads. Unlike the case with pennylane/qiskit/qulacs solvers, this does not use Ray. The class name is unchanged from the other backends in order to maintain a consistent interface for the QuantumCircuit module.
 """
 import numpy as np
 import simulator
@@ -28,11 +28,15 @@ class RemoteExecutor:
         num_qubits : int
             Number of qubits in the quantum circuit.
         single_qubit_noise : dict
-            Dictionary containing the single qubit noise parameters.
+            Single qubit noise operators, ``{qubit: {gate_name: [2x2 Kraus operators]}}``. The C++ code stores the entries by position, so the keys must be the qubits 0 to num_qubits-1 inserted in ascending order.
         two_qubit_noise : dict
-            Dictionary containing the two qubit noise parameters.
+            Two qubit noise operators, ``{gate_name: {(q1, q2): [4x4 Kraus operators]}}``. The Kraus operators are little-endian: ``q1`` is the least significant bit of the matrix index.
         num_cores : int
-            Number of cores to use for parallel execution. Defaults to 2.
+            Number of OpenMP threads to use for parallel execution. Defaults to 2.
+
+        Notes
+        -----
+        Every gate in the instruction list except "unitary" must have noise operators for its qubit (single qubit gates) or its ordered qubit pair (two qubit gates).
         """
         self.num_qubits = num_qubits
         self.single_qubit_noise = single_qubit_noise
@@ -44,21 +48,19 @@ class RemoteExecutor:
             instruction_list:list[list[str, list[int], float]]
             )->np.ndarray[np.float64]:
         """
-        Method that calls the C++ simulation backend.
+        Method that calls the C++ simulation backend (``simulator.simulate_circuit``) to run all trajectories.
 
         Parameters
         ----------
         num_trajectories : int
-            Number of trajectories to run in parallel.
-        instruction_list : list[list[str, list[int], float]])
-            List of instructions to build the quantum circuit.
-        qubits : list[int]
-            List of qubits that should be measured.
+            Total number of trajectories to simulate.
+        instruction_list : list[list[str, list[int], float]]
+            List of instructions ``[gate_name, qubits, parameter]`` to build the quantum circuit; single qubit gates repeat the qubit (``["rx", [0, 0], 3.14159]``) and gates without a parameter use 0 (``["cz", [0, 1], 0]``).
 
         Returns
         -------
         np.ndarray[np.float64]
-            Output probabilities of the noisy quantum circuit simulation.
+            Probabilities of all 2^n basis states averaged over all trajectories, in little-endian order (qubit 0 is the least significant bit of the state index).
         """
         output_array = np.zeros(1 << self.num_qubits, dtype=np.complex128)
         simulator.simulate_circuit(instruction_list, output_array, self.single_qubit_noise, self.two_qubit_noise, self.num_qubits, True, num_trajectories, False, self.num_cores)

@@ -3,16 +3,16 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module allows users to generate the noise operators for single qubit and two qubit gates from the noise model dictionary obtained from the the calibration data from IBM Hardware using the class BuildModel.
+This module allows users to generate the noise operators (Kraus channels) for single qubit and two qubit gates from a Qiskit noise model dictionary (e.g. obtained from the calibration data of IBM Hardware) using the class BuildModel.
 
-The module allows users to filter out noise instructions that have a certain user-defined probability of occurrance (called threshold). The output from the module are the noise operators for single and two qubit gates, the connectivity chart for the specified device and the error operators on the measurement operation.
+The module allows users to filter out noise terms whose probability of occurrence is below a user-defined threshold (the remaining probabilities are renormalised). The outputs of the module are the Kraus channels for the single and two qubit basis gates, the readout (measurement) error matrix of each qubit and the connectivity map of the selected qubits.
 
-The connectivity chart is created from the two qubit gate instruction set where the directionality and the connection between qubits in the hardware is considered. An example usage is as follows:
+The connectivity map is created from the qubit pairs that have two qubit basis gate errors in the noise model. It is undirected (each qubit lists all its neighbours); the directed pairs of the noise model are kept in the attribute ``qubit_coupling_map``. When a qubit layout (a list of physical qubits) is given, all outputs are relabelled to the logical indices 0..n-1 in the order of the layout. An example usage is as follows:
 
 Example:
     >>> from NoisyCircuits.utils.BuildQubitGateModel import BuildModel
-    >>> model = BuildModel(noise_model=noise_model, num_qubits=num_qubits, num_cores=2, threshold=1e-6, basis_gates=[["sx"], ["cx"]], verbose=True)
-    >>> single_qubit_noise, two_qubit_noise, connectivity, measurement_noise = model.build_qubit_gate_model()
+    >>> model = BuildModel(noise_model=noise_model, num_qubits=num_qubits, num_cores=2, threshold=1e-6, basis_gates=[["x", "sx", "rz"], ["ecr"]], verbose=True)
+    >>> single_qubit_noise, two_qubit_noise, measurement_noise, connectivity = model.build_qubit_gate_model()
 
 Additionally, it needs to be noted that the QuantumCircuit module automatically builds the noise model without the user requiring to call this in the script.
 """
@@ -31,14 +31,14 @@ def _map_instruction_qubits(instrs, gate_qubits)->list:
     Parameters
     ----------
     instrs : list
-        List of instructions to map. 
-    gate_qubits : dict
-        Mapping of qubit indices to gate qubits.
+        List of instructions (dictionaries with a "qubits" entry) to map.
+    gate_qubits : list[int]
+        The physical qubits of the gate; the local qubit index i in an instruction is replaced by gate_qubits[i].
 
     Returns
     -------
     list
-        List of mapped instructions.
+        List of copies of the instructions with the mapped qubits.
     """
     mapped = []
     for inst in instrs:
@@ -72,12 +72,13 @@ def _extract_kraus(instrs)->list:
     return None
 
 def _ensure_ctpt(kraus_ops:list)->bool:
-    """Ensures that the given Kraus operators form a CPTP map.
+    """
+    Checks whether the given Kraus operators form a CPTP map, i.e. whether the sum of K^dagger K equals the identity (within np.allclose tolerance). The operators are not modified.
 
     Parameters
     ----------
     kraus_ops : list
-        List of Kraus operators to check.
+        List of Kraus operators (np.ndarray of equal shape) to check.
 
     Returns
     -------
@@ -95,7 +96,7 @@ def _drop_errors(probabilities : list,
                 threshold : float
             ) -> tuple[list, list]:
     """
-    Filters out errors based on a probability threshold for single qubit error models.
+    Filters out errors based on a probability threshold for single qubit error models. Terms with a probability below the threshold are dropped and the remaining probabilities are renormalised to sum to 1.
 
     Parameters
     ----------
@@ -104,14 +105,14 @@ def _drop_errors(probabilities : list,
     instructions : list
         List of error instructions.
     kraus : list
-        List of Kraus operator sets of each instruction
+        List of Kraus operator sets of each instruction.
     threshold : float
-        Probability threshold for filtering.
+        Probability threshold for filtering (terms with probability >= threshold are kept).
 
     Returns
     -------
-    tuple[list, list]
-        Filtered probabilities and instructions.
+    tuple[list, list, list]
+        Filtered and renormalised probabilities (list[float]), the filtered instructions (list[str]) and the filtered Kraus operator sets.
     """
     probs = np.array(probabilities)
     instrs = np.array(instructions)
@@ -127,7 +128,7 @@ def _drop_errors(probabilities : list,
 def _convert_op_to_ctpt(ops:list[np.ndarray],
                         scale:float)->list[np.ndarray]:
     """
-    Helper method to apply scaling to the operators to convert them to CPTP form.
+    Helper method that multiplies each operator by a scaling factor, used to weight the Kraus operators of an error term by the square root of its probability.
 
     Parameters
     ----------
@@ -139,7 +140,7 @@ def _convert_op_to_ctpt(ops:list[np.ndarray],
     Returns
     -------
     list[np.ndarray]
-        List of operators ensuring CPTP map.
+        List of the scaled operators.
     """
     out = [scale * op for op in ops]
     return out
@@ -191,25 +192,34 @@ def _post_process_single_qubit_errors_single_qubit(qubit_errors:dict,
                                                     instruction_map:dict,
                                                 )->dict:
     """
-    Method that post-processes the single-qubit errors for a single qubit on a single core.
+    Method that post-processes the single-qubit errors for a single qubit on a single core. For every gate, each error term is turned into its Kraus operators (product of the instructions of the term, scaled by the square root of its probability) and all terms are collected into one Kraus channel.
 
     Parameters
     ----------
     qubit_errors : dict
-        The dictionary of single-qubit errors for a specific qubit.
+        The dictionary of single-qubit errors for a specific qubit, of the form {gate: {"instructions": list[str], "probabilities": list[float], "kraus": list}} where each instruction is a "-"-joined chain of instruction names (e.g. "x-kraus").
     qubit_index : int
-        The index of the qubit being processed.
+        The index of the qubit being processed (used in the error message).
     num_qubits : int
-        Total number of qubits.
+        Total number of qubits (not used).
     threshold : float
-        Threshold for dropping errors.
+        Threshold for dropping errors: terms with a probability below it are dropped and the rest renormalised. If None, no terms are dropped.
     instruction_map : dict
         Map of instruction names to their matrix representations.
 
     Returns
     -------
     dict
-        Dictionary of post-processed single-qubit errors for the specific qubit.
+        Dictionary {gate: {"qubit_channel": list[np.ndarray]}} with the 2x2 Kraus operators of each gate of the qubit.
+
+    Raises
+    ------
+    ValueError
+        If the processed Kraus operators of a gate do not form a CPTP map.
+    AssertionError
+        If the threshold filters out all error terms of a gate (the remaining probabilities cannot sum to 1).
+    KeyError
+        If an error term contains an unsupported instruction name (supported: id, x, y, z, reset, kraus).
     """
     operator_function_map = {
         "id" : lambda x, k_ops: _apply_operation(x, [instruction_map["id"]]),
@@ -254,26 +264,26 @@ def _two_qubit_instruction_to_operator(
         instruction_map : dict
 ) -> list[np.ndarray]:
     """
-    Function to convert a noise instruction to a noise operator for a two qubit quantum gate. This follows a little endian ordering on the qubit pairs according to the noise dict definition from qiskit.
+    Function to convert a noise instruction to the 4x4 noise operators of a two qubit quantum gate. The input follows Qiskit's little-endian convention of the noise dict (Pauli labels and two qubit Kraus matrices); the output is big-endian in the order of qpair, i.e. qpair[0] is the most significant qubit of the 4x4 matrices. Single qubit instructions are embedded with the identity on the other qubit of the pair.
 
     Parameters
     ----------
     instruction : dict
-        Noise instructions as a dictionary with qubits mapped to hardware
+        Noise instruction as a dictionary with qubits mapped to the hardware qubits.
     qpair : tuple[int]
-        The qubits on which the two qubit gate acts on
+        The qubits on which the two qubit gate acts.
     instruction_map : dict
-        Map of instruction name to operator
+        Map of instruction name to operator.
 
     Returns
     -------
     list[np.ndarray]
-        List of local operators for the instruction
+        List of 4x4 operators for the instruction.
 
     Raises
     ------
     ValueError
-        If the instruction is not supported
+        If the instruction is not supported (supported: pauli, two qubit kraus and the single qubit instructions kraus, reset, id, x, y, z).
     """
     name = instruction["name"]
     qubits = instruction["qubits"]
@@ -309,25 +319,27 @@ def _get_two_qubit_gate_noise_operators_single_pair(
         instruction_map : dict
 ) -> dict:
     """
-    Function to post-process and retreive the error operators for two qubit gates for a single qubit pair
+    Function to post-process and retrieve the error operators of a two qubit gate for a single qubit pair. The probabilities are renormalised to sum to 1; each error term is turned into its Kraus operators (product of the operators of its instructions, scaled by the square root of its probability) and all terms are collected into one Kraus channel.
 
     Parameters
     ----------
     qpair : tuple[int]
-        Tuple of the two qubits in the qubit coupler gate pair
+        Tuple of the two qubits in the qubit coupler gate pair.
     error_data : dict
-        Dictionary containing the error data for two qubit gates
+        Dictionary {"instructions": list[list[dict]], "probabilities": list[float]} containing the error terms of the gate on this pair.
     instruction_map : dict
-        Map of instruction name to operator
+        Map of instruction name to operator.
 
     Returns
     -------
-    Dictionary containing the processed two qubit error operators for the specific qubit pair for a two qubit gate
+    dict
+        Dictionary {"qubit_channel": list[np.ndarray]} with the 4x4 Kraus operators of the pair, with qpair[0] as the most significant qubit.
 
     Raises
     ------
     ValueError
-        If the processed error operators do not form a CPTP map
+        - If the processed error operators do not form a CPTP map.
+        - If an error term contains an unsupported instruction (raised by _two_qubit_instruction_to_operator).
     """
     probabilities = np.array(error_data["probabilities"], dtype=np.float64)
     probabilities /= np.sum(probabilities)
@@ -355,23 +367,32 @@ def _get_two_qubit_gate_noise_operators_single_pair(
 
 class BuildModel:
     """
-    Module that generates the noise operators for each gate on each qubit from the noise model.
+    Class that generates the noise operators (Kraus channels) for each gate on each qubit from the noise model.
 
     Parameters
     ----------
     noise_model : dict
-        The noise model to use. Provided as a JSON-ised dictionary.
+        The noise model to use. Provided as a JSON-ised Qiskit noise model dictionary (with an "errors" list).
     num_qubits : int
         The number of qubits in the model.
     num_cores : int, optional
         The number of cores to use for parallel processing. Defaults to 2.
     threshold : float, optional
-        The threshold for noise. Defaults to 1e-12.
+        The probability threshold for the noise terms, in the range [0, 1]: terms with a probability below it are dropped and the remaining probabilities are renormalised. Defaults to 1e-12.
     basis_gates : list[list[str]]
-        List of basis gates for single qubit and two qubit operators.
-    verbose : bool
+        List of basis gates as [single qubit gate names, two qubit gate names], using the gate names of the noise model. Required: the default None raises a ValueError.
+    verbose : bool, optional
         Flag to indicate whether logging is required or not. Defaults to True.
-               
+    qubit_layout : list[int] | None, optional
+        The physical qubits of the device to use, of length num_qubits; physical qubit qubit_layout[i] becomes logical qubit i in the outputs of build_qubit_gate_model. Defaults to None, which uses the physical qubits 0..num_qubits-1.
+
+    Attributes
+    ----------
+    use_qubits : list[int]
+        The physical qubits used (qubit_layout, or 0..num_qubits-1 if no layout is given).
+    qubit_coupling_map : list[tuple[int, int]]
+        The directed qubit pairs (as given in the noise model) that have errors for a two qubit basis gate, with one entry per gate and pair. Empty until build_qubit_gate_model is called, which fills it and relabels it to logical indices when a qubit layout is used.
+
     Raises
     ------
     TypeError
@@ -380,10 +401,12 @@ class BuildModel:
         - If threshold is not a float or int.
         - If basis_gates is not a list of lists of strings.
         - If verbose is not a boolean.
+        - If qubit_layout is not a list of integers.
     ValueError
         - If num_qubits is not a positive integer or threshold is not between 0 and 1.
         - If num_cores is not a positive integer, or greater than the number of available CPU cores.
-        - If basis_gates is None or not a list of lists of strings.
+        - If basis_gates is None.
+        - If qubit_layout does not contain exactly num_qubits entries, contains duplicate entries or negative indices.
     """
     def __init__(self,
                  noise_model : dict,
@@ -395,7 +418,7 @@ class BuildModel:
                  qubit_layout : list[int] | None = None
             ) -> None:
         """
-        Initializes the BuildModel with a noise model, number of qubits, and an optional threshold.
+        Initializes the BuildModel with the noise model and the build settings, and validates the inputs.
         """
         if not isinstance(noise_model, dict):
             raise TypeError("Noise model must be a dictionary.")
@@ -507,7 +530,7 @@ class BuildModel:
                            allowed_qubits:list[int],
                            basis_gates:list[str])->dict:
         """
-        Extracts Two Qubit errors from the noise model data.
+        Extracts the errors of all two qubit basis gates from the noise model data, for the qubit pairs whose qubits are both in allowed_qubits. Each such pair is also appended to self.qubit_coupling_map (as the directed pair given in the noise model).
 
         Parameters
         ----------
@@ -516,12 +539,12 @@ class BuildModel:
         allowed_qubits : list[int]
             List of allowed qubits.
         basis_gates : list[str]
-            List of basis gates to consider.
+            List of two qubit basis gates to consider.
 
         Returns
         -------
         dict
-            Dictionary of extracted ECR errors.
+            Nested dictionary {gate: {(q0, q1): [{"instructions": list[dict], "probability": float}, ...]}} with one entry per gate in basis_gates (empty if the noise model has no errors for it) and the instruction qubits mapped to the hardware qubits.
         """
         allowed_qubits = set(allowed_qubits)
         two_qubit_errors = {}
@@ -554,7 +577,7 @@ class BuildModel:
       
     def _initialize_noise_maps(self)->None:
         """
-        Helper method to initialize the instruction map and operator function map for processing noise instructions.
+        Helper method to initialize the instruction map (self.instruction_map: instruction name to 2x2 matrix, including the reset operators K0 and K1) used for processing noise instructions.
         """
         self.instruction_map = {
             "id" : np.array([[1, 0], [0, 1]], dtype=np.complex128),
@@ -571,17 +594,19 @@ class BuildModel:
                                          basis_gates:list
                                         )->dict:
         """
-        Post-processes the single-qubit errors to create a dictionary for qubits with their respective error instructions that can be directly applied without further processing.
+        Post-processes the single-qubit errors (in parallel over the qubits) to create, for every qubit in self.use_qubits, the Kraus channel of each single qubit basis gate that can be directly applied without further processing. Qubits or gates without error data in the noise model get a noiseless channel [identity, zero matrix]; a warning is logged for qubits that have no single qubit gate errors at all.
 
         Parameters
         ----------
         single_qubit_errors : dict
             The dictionary of single-qubit errors extracted from the noise model.
+        basis_gates : list
+            List of single qubit basis gate names.
 
         Returns
         -------
         dict
-            Dictionary of post-processed single-qubit errors.
+            Dictionary {qubit: {gate: {"qubit_channel": list[np.ndarray]}}} with the 2x2 Kraus operators, keyed by physical qubit.
         """
         no_noise_qubit_channel = [np.eye(2, dtype=np.complex128), np.zeros((2,2), dtype=np.complex128)]
         single_qubit_errors_processed = {}
@@ -608,19 +633,19 @@ class BuildModel:
                                 threshold:float=1e-12
                             )->dict:
         """
-        Post-processes the ECR errors to create a dictionary of instructions, probabilities, and Kraus operators for each qubit pair.
+        Post-processes the errors of all two qubit basis gates: drops the error terms with a probability below the threshold and collects the remaining instructions and probabilities for each qubit pair. Pairs without remaining terms are left out. The probabilities are not renormalised here (this is done in _get_two_qubit_gate_noise_operators).
 
         Parameters
         ----------
         two_qubit_errors : dict
-            The two-qubit gate errors to process.
+            The two-qubit gate errors to process, as returned by _extract_two_qubit_errors.
         threshold : float, optional
             The probability threshold for filtering errors. Defaults to 1e-12.
 
         Returns
         -------
         dict
-            A dictionary containing the processed two-qubit errors.
+            Dictionary {gate: {(q0, q1): {"instructions": list[list[dict]], "probabilities": list[float]}}}.
         """
         processed_errors = {}
         self.logger.info("Processing two-qubit gate errors.")
@@ -675,17 +700,17 @@ class BuildModel:
                                            two_qubit_gate_errors:dict
                                         )->dict:
         """
-        Constructs the Error Operators for the two-qubit gates from the processed error instructions.
+        Constructs the Error Operators for the two-qubit gates from the processed error instructions (in parallel over the qubit pairs). The probabilities of each pair are renormalised to sum to 1.
 
         Parameters
         ----------
         two_qubit_gate_errors : dict
-            The processed two-qubit gate errors.
-        
+            The processed two-qubit gate errors, as returned by _post_process_two_qubit_errors.
+
         Returns
         -------
         dict
-            Dictionary of two-qubit gate error operators.
+            Dictionary {gate: {(q0, q1): {"qubit_channel": list[np.ndarray]}}} with the 4x4 Kraus operators of each pair, with q0 as the most significant qubit.
         """
         two_qubit_gate_error_operators = {}
         use_cores = min(self.num_cores, self.num_qubits-1)
@@ -706,19 +731,19 @@ class BuildModel:
                                  use_qubits:list
                                 )->dict:
         """
-        Creates a connectivity map from Two Qubit Gate error instructions showing which qubits are connected.
+        Creates a connectivity map from Two Qubit Gate error instructions showing which qubits are connected. Two qubits are connected if any two qubit basis gate (self.basis_gates[1]) has errors for the pair in either direction.
 
         Parameters
         ----------
         two_qubit_gate_error_instructions : dict
-            Dictionary of Two Qubit Gate error instructions with qubit pairs as keys.
+            Dictionary of Two Qubit Gate error instructions keyed by gate name, then by qubit pair (q0, q1).
         use_qubits : list
             List of qubits being used in the system.
-        
+
         Returns
         -------
         dict
-            Connectivity map showing which qubits are connected to each other.
+            Symmetric connectivity map {qubit: [neighbouring qubits]} with an entry (possibly empty) for every qubit in use_qubits.
         """
         connectivity_map = {qubit: [] for qubit in use_qubits}
 
@@ -772,7 +797,7 @@ class BuildModel:
                                     extract_qubits:list[int]
                                 )->dict:
         """
-        Extracts the measurement errors from the noise model data.
+        Extracts the measurement (readout) errors from the noise model data. Requested qubits without readout data are left out of the result; a warning is logged if no readout data is found for any requested qubit or if a requested qubit index exceeds the largest qubit index with readout data.
 
         Parameters
         ----------
@@ -780,16 +805,16 @@ class BuildModel:
             List of Noise model entries from Qiskit JSON.
         extract_qubits : list[int]
             List of qubits for which to extract measurement errors.
-        
+
         Returns
         -------
         dict
-            Dictionary of measurement errors for the specified qubits.
-        
+            Dictionary {qubit: np.ndarray} with the 2x2 readout matrix of each qubit, the transpose of the Qiskit roerror probabilities: entry [j, i] is the probability of measuring j when the qubit is in state i.
+
         Raises
         ------
         ValueError
-            When a requested number of qubits exceeds the number of qubits in the system or when the requested qubits are not in the system.
+            If more qubits are requested than the noise model has readout errors for.
         """
         measurement_errors = {}
         system_qubits = []
@@ -815,18 +840,35 @@ class BuildModel:
 
     def build_qubit_gate_model(self)->tuple[dict, dict, dict, dict]:
         """
-        Builds the qubit gate model by extracting single-qubit and two-qubit gate errors from the noise model.
-        
+        Builds the qubit gate model by extracting the single-qubit gate, two-qubit gate and measurement errors of the qubits in use from the noise model and converting them into Kraus channels and readout matrices.
+
+        If a qubit layout other than [0, ..., num_qubits-1] is used, all qubit keys of the outputs (and self.qubit_coupling_map) are relabelled from physical qubits to logical indices 0..num_qubits-1, where logical qubit i is physical qubit qubit_layout[i]. Otherwise the keys are the physical qubits 0..num_qubits-1.
+
         Returns
         -------
         tuple[dict, dict, dict, dict]
-            A tuple containing the single-qubit gate error instructions, two-qubit gate error instructions, measurement error instructions and the connectivity map.
+            A tuple (single_qubit_errors, two_qubit_errors, measurement_errors, connectivity_map):
+
+            - single_qubit_errors : {qubit: {gate: {"qubit_channel": list[np.ndarray]}}} with the 2x2 Kraus operators of every single qubit basis gate.
+            - two_qubit_errors : {gate: {(q0, q1): {"qubit_channel": list[np.ndarray]}}} with the 4x4 Kraus operators of every two qubit basis gate, q0 being the most significant qubit. The pairs are the directed pairs of the noise model; connected pairs without error data for a gate get a noiseless channel in both directions.
+            - measurement_errors : {qubit: np.ndarray} with the 2x2 readout matrix, entry [j, i] being the probability of measuring j when the qubit is in state i.
+            - connectivity_map : {qubit: [neighbouring qubits]}, symmetric.
 
         Raises
         ------
         ValueError
-            - If the noise model does not contain data for the required qubits due to not existing on the physcial device.
+            - If the noise model does not contain data for some of the requested qubits because they do not exist on the physical device.
             - If the noise model does not contain information regarding the specified basis gates.
+            - If more qubits are requested than the noise model has readout errors for.
+            - If the processed Kraus operators of a gate do not form a CPTP map, or a two qubit gate error contains an unsupported instruction.
+            - If the qubits in use are not connected on the device (the connectivity map has more than one connected component).
+        UserWarning
+            Raised as an exception (not issued as a warning):
+
+            - If no two qubit gate errors are found for the basis gates and more than one qubit is used.
+            - If no single qubit gate errors are found while two qubit gate errors are present.
+        AssertionError
+            If the threshold filters out all single qubit error terms of a gate.
         """
         device_qubits = {
             q for entry in self.noise_model["errors"] for gate_qubits in entry.get("gate_qubits", []) for q in gate_qubits

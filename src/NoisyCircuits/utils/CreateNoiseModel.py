@@ -50,16 +50,27 @@ class CreateNoiseModel:
     ----------
     calibration_data_file : str
         The path to the CSV file containing the calibration data.
-    
+    basis_gates : list[list[str]]
+        The basis gates as [single qubit gate names, two qubit gate names], e.g. [["x", "sx", "rz"], ["cz"]]. The gate names are expected in lower case, as in the CSV column names ("<gate> Error").
+
     Raises
     ------
-    TypeError:
-        - calibration_data_file should be a string representing the path to the CSV file.
-        - basis_gates should be a list of lists of strings representing the basis gates for the quantum hardware.
+    TypeError
+        - If calibration_data_file is not a string representing the path to the CSV file.
+        - If basis_gates is not a list of lists of strings.
     FileNotFoundError
         If the specified CSV file is not found.
     ValueError
-        If the CSV file does not contain the required columns or if the data is not in the expected format.
+        If the CSV file does not contain one of the required columns: "Qubit", "T1 (us)", "T2 (us)", "Prob meas 0 prep 1", "Prob meas 1 prep 0", "Single Qubit Gate Length (ns)", "Gate Length (ns)" and "<gate> Error" for every basis gate.
+
+    Notes
+    -----
+    - The "Qubit" column must contain the qubits 0..N-1 in row order, since the coupler entries refer to the other qubit by its row.
+    - T1 and T2 are given in microseconds. If T2 > 2*T1 for a qubit, T2 is set to 2*T1 and a message is printed.
+    - The readout error of each qubit is built from "Prob meas 0 prep 1" and "Prob meas 1 prep 0".
+    - Every single qubit basis gate (including rz) gets a thermal relaxation error for the duration "Single Qubit Gate Length (ns)" (read as an integer), composed with a depolarizing error chosen so that the total gate error matches the "<gate> Error" value. An empty single qubit gate error is treated as 1.0 (the depolarizing probability is then clipped to its maximum).
+    - The qubit couplers are defined by the "Gate Length (ns)" column: a cell "t1:L1;t2:L2" of qubit q defines the pairs (q, t1) and (q, t2) with the gate lengths L1 and L2 in ns. The two qubit "<gate> Error" cells use the same "target:value;..." format; empty cells mean no data.
+    - Every coupler gets, for each two qubit basis gate, the thermal relaxation of both qubits for the gate length composed with a two qubit depolarizing error matching the gate error. If the gate has no error value for the pair, the value of the first other two qubit basis gate with entries in that row is used if it contains the pair; otherwise the gate error is set to 1.0. A message is printed in both cases.
 
     Example
     -------
@@ -101,7 +112,7 @@ class CreateNoiseModel:
                                           dim:int
                                           )->float:
         """
-        Private method to compute the depolarizing probability.
+        Private method to compute the depolarizing probability that, composed with the thermal relaxation error, gives the specified gate error: dim * (gate_error - (1 - F_thermal)) / (dim * F_thermal - 1).
 
         Parameters
         ----------
@@ -110,12 +121,12 @@ class CreateNoiseModel:
         F_thermal : float
             The average gate fidelity of the thermal relaxation error.
         dim : int
-            The dimension of the gate matrix
+            The dimension of the gate matrix (2 for single qubit gates, 4 for two qubit gates).
 
         Returns
         -------
         float
-            The depolarizing probability.
+            The depolarizing probability, clipped to the valid range [0, 4^n / (4^n - 1)] with n = log2(dim) qubits.
         """
         depol_prob = dim * (gate_error - (1 - F_thermal)) / (dim * F_thermal - 1)
         n = int(np.log2(dim))
@@ -149,12 +160,19 @@ class CreateNoiseModel:
     
     def create_noise_model(self)->dict:
         """
-        Method to create the noise model from the calibration data.
+        Method to create the noise model from the calibration data (see the class Notes for how the errors are built).
 
         Returns
         -------
         dict
-            The noise model of the specified backend in dictionary format.
+            The Qiskit Aer noise model in dictionary format, as returned by NoiseModel.to_dict(serializable=True).
+
+        Raises
+        ------
+        ValueError
+            If a coupler cell is not in the "target:value;..." format.
+        IndexError
+            If a coupler refers to a qubit index greater than or equal to the number of rows of the calibration data.
         """
         noise_model = NoiseModel()
         qubits = self.calibration_data["Qubit"].tolist()
@@ -239,9 +257,11 @@ class CreateNoiseModel:
 
 class GetNoiseModel:
     """
-    This class allows the user to obtain the noise model from the calibration data of IBM Quantum Hardware using IBM Rest API. This class retreives the calibration data of the specified backend and processes it to create the noise model in dictionary format. 
+    This class allows the user to obtain the noise model from the calibration data of IBM Quantum Hardware using IBM Rest API. This class retrieves the calibration data of the specified backend and processes it to create the noise model in dictionary format.
 
     A valid IBM Quantum API token and CRN is required to access the calibration data of the backend.
+
+    The constructor already makes network calls: it obtains an IAM access token for the API token and requests the backend configuration to choose the basis gates from the QPU family (Heron: [["x", "sx", "rz", "rx"], ["cz", "rzz"]], Eagle: [["x", "sx", "rz"], ["ecr"]]). Other QPU families are not supported.
 
     Parameters
     ----------
@@ -257,12 +277,14 @@ class GetNoiseModel:
     TypeError
         If backend_name, token or service_crn is not a string.
     ValueError
-        If there is an issue connecting to the IBM Quantum API or if the backend is not found in the user's account.
+        - If the IAM access token cannot be obtained for the given API token.
+        - If the backend configuration cannot be retrieved, e.g. because the backend is not found in the user's account.
+        - If the QPU family of the backend is neither Heron nor Eagle.
 
     Example
     -------
         >>> from NoisyCircuits.utils.CreateNoiseModel import GetNoiseModel
-        >>> backend_name = "ibm_perth"
+        >>> backend_name = "ibm_fez"
         >>> token = "your_ibm_quantum_api_token"
         >>> service_crn = "your_ibm_quantum_service_crn"
         >>> noise_model_generator = GetNoiseModel(backend_name=backend_name, token=token, service_crn=service_crn)
@@ -274,7 +296,7 @@ class GetNoiseModel:
                  service_crn:str
                 )->None:
         """
-        Constructor for the GetNoiseModel class.
+        Constructor for the GetNoiseModel class; obtains the IAM access token and the basis gates of the backend.
         """
         if not isinstance(backend_name, str):
             raise TypeError("backend_name must be a string")
@@ -370,14 +392,23 @@ class GetNoiseModel:
                              file_name:str=None
                             )->None:
         """
-        Private method of the class that converts the raw calibration data in the JSON format obtained from IBM Quantum API to a dataframe and optionally saves it as a CSV file.
+        Private method of the class that converts the raw calibration data in the JSON format obtained from IBM Quantum API (self.calibration_json) to a dataframe in the CSV format expected by CreateNoiseModel and optionally saves it as a CSV file.
+
+        The rows are the qubits in the order of the calibration data. If only one of T1 and T2 is reported for a qubit, the missing one is set to the other; if both are missing, both are set to inf (no thermal decay). A message is printed in each case. The two qubit gate entries are written as "target:value;..." cells in the row of the first qubit of the gate; the "Gate Length (ns)" column is taken from the first two qubit basis gate with data for that qubit. Calibration values that are not reported are left as NaN or empty.
 
         Parameters
         ----------
         save_csv : bool, optional
             Flag to decide whether to save the converted calibration data as a CSV file. Defaults to False.
-        desitnation : str, optional
-            The directory where the CSV file should be saved if required by the user. If None and the csv needs to be saved, the file will be saved in the current working directory. Defaults to None.
+        destination : str, optional
+            The directory where the CSV file is saved if save_csv is True. It must be given when save_csv is True (get_noise_model replaces None by the current working directory). Defaults to None.
+        file_name : str, optional
+            The name of the CSV file, used as given, if save_csv is True. It must be given when save_csv is True (get_noise_model generates a name for None). Defaults to None.
+
+        Returns
+        -------
+        pd.DataFrame
+            The converted calibration data.
         """
         column_names = ["Qubit", "T1 (us)", "T2 (us)", "Prob meas 0 prep 1", "Prob meas 1 prep 0", "Single Qubit Gate Length (ns)"]
         for gate in self._basis_gates[0]:
@@ -480,21 +511,24 @@ class GetNoiseModel:
         save_csv : bool, optional
             Flag to enable saving the converted calibration data as a CSV file. Defaults to False.
         destination : str, optional
-            The directory where the CSV file should be saved if required by the used. Defaults to None, in which case the file will be saved in the current working directory. Relevant only if save_csv is set to True.
+            The directory where the CSV file should be saved if required by the user. Defaults to None, in which case the file will be saved in the current working directory. Relevant only if save_csv is set to True.
         file_name : str, optional
-            The name of the CSV file to save the converted calibration data. Defaults to None, in which case the file will be saved with a computer generated name. Relevant only if save_csv is set to True.
+            The name of the CSV file to save the converted calibration data; ".csv" is appended if missing. Defaults to None, in which case the name "calibration_data_<backend_name>_<YYYYmmdd-HHMMSS>.csv" is used. Relevant only if save_csv is set to True.
 
         Returns
         -------
         dict
-            The noise model of the specified backend in dictionary format.
-        
+            The noise model of the specified backend in dictionary format, built from the converted calibration data by CreateNoiseModel.create_noise_model with the basis gates of the backend.
+
         Raises
         ------
         TypeError
-            If any of the input arguments are not of the expected type, an error is raised with a detailed message indicating the expected type for each argument.
+            - If save_csv is not a boolean.
+            - If save_csv is True and destination (when given) or file_name (when given) is not a string.
         NotADirectoryError
-            If the specified destination for saving the CSV file is not a valid directory, an error is raised with a detailed message indicating the issue with the provided destination path.
+            If save_csv is True and the specified destination is not an existing directory.
+        ValueError
+            If the calibration data cannot be retrieved from the IBM Quantum API.
         """
         if not isinstance(save_csv, bool):
             raise TypeError("save_csv must be a boolean value")

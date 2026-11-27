@@ -1,3 +1,8 @@
+/**
+ * This header file implements the Monte-Carlo Wavefunction (MCWF) trajectory loop shared by the shared memory simulator (Simulator.cpp) and the MPI simulator (Executor.hpp).
+ * The threads are split into groups. Each group evolves one trajectory at a time on its own statevector, and the threads of a group split the amplitudes of every noisy instruction between them.
+ * The group size is chosen from the L3 cache available per core (auto_group_size, fit_group_size).
+ */
 
 #pragma once
 #include "TypeDefs.hpp"
@@ -22,14 +27,20 @@
 #endif
 
 
+/**
+ * Struct for a reusable spinning barrier shared by the threads of one trajectory group
+ *
+ * wait() returns once `size` threads have called it. The last thread to arrive resets the counter and advances the generation.
+ * Waiting threads spin with a pause instruction for 4096 iterations and then yield. With size == 1, wait() returns immediately.
+ */
 // Padding instead of alignas(64): new[] of an over-aligned type needs C++17 aligned allocation, which Apple Clang
 // rejects when the deployment target is older than macOS 10.13 (common for Python builds on Intel Macs).
 struct GroupBarrier{
-    std::atomic<unsigned> counter{0};
+    std::atomic<unsigned> counter{0};       // Threads that have arrived in the current generation
     char pad_counter[64];
-    std::atomic<unsigned> generate{0};
+    std::atomic<unsigned> generate{0};      // Generation number, advanced when all threads have arrived
     char pad_generate[64];
-    unsigned size = 1;
+    unsigned size = 1;                      // Number of threads in the group
     void wait(){
         if (size == 1){
             return;
@@ -52,15 +63,71 @@ struct GroupBarrier{
     } 
 };
 
+/**
+ * Function that maps a pair index to the index of the pair's amplitude with target bit 0 by inserting a zero bit at the target position
+ *
+ * Inputs:
+ *      p : const std::size_t
+ *          Pair index, 0 <= p < 2^(n-1)
+ *      st : const std::size_t
+ *          Stride 2^q of the target qubit q
+ *
+ * Returns:
+ *      std::size_t
+ *          Index of the amplitude with target bit 0; the amplitude with target bit 1 is at this index + st
+ */
 static inline std::size_t pair_index(const std::size_t p, const std::size_t st){
     return (p & (st - 1)) | ((p & ~(st - 1)) << 1);
 }
 
+/**
+ * Function that maps a quad index to the index of the quad's amplitude with both target bits 0 by inserting zero bits at both target positions
+ *
+ * Inputs:
+ *      g : const std::size_t
+ *          Quad index, 0 <= g < 2^(n-2)
+ *      low : const std::size_t
+ *          Stride of the lower target qubit
+ *      high : const std::size_t
+ *          Stride of the higher target qubit (low < high)
+ *
+ * Returns:
+ *      std::size_t
+ *          Index i0 of the amplitude with both target bits 0; the other three amplitudes are at i0 + s1, i0 + s2 and i0 + s1 + s2
+ */
 static inline std::size_t quad_index(const std::size_t g, const std::size_t low, const std::size_t high){
     const std::size_t g_l = (g & (low - 1)) | ((g & ~(low - 1)) << 1);
     return (g_l & (high - 1)) | ((g_l & ~(high - 1)) << 1);
 }
 
+/**
+ * Function that computes one thread's partial sums of the reduced density matrix of the target qubit(s) over the pairs (1 target) or quads (2 targets) with index in [u0, u1)
+ *
+ * Inputs:
+ *      s : const complex128*
+ *          Pointer to the statevector
+ *      num_targets : const std::size_t
+ *          Number of target qubits (1 or 2)
+ *      s1 : const std::size_t
+ *          Stride 2^q of the first target qubit (qubits[0])
+ *      s2 : const std::size_t
+ *          Stride of the second target qubit (unused for 1 target)
+ *      u0 : const std::size_t
+ *          First pair/quad index of this thread
+ *      u1 : const std::size_t
+ *          End (exclusive) of the pair/quad index range of this thread
+ *      out : double*
+ *          Output buffer for 4 (1 target) or 16 (2 targets) values
+ *
+ * Returns:
+ *      None
+ *
+ * Notes:
+ *      With rho_jk = sum psi_j conj(psi_k) over the range, and local basis index 1 = first target set, 2 = second target set, the output is
+ *      {rho_00, rho_11, Re rho_01, Im rho_01} for 1 target and
+ *      {rho_00, rho_11, rho_22, rho_33, Re/Im of rho_01, rho_02, rho_03, rho_12, rho_13, rho_23} for 2 targets.
+ *      The sum of the outputs of all threads of a group is the full reduced density matrix (see rho_from_sum).
+ */
 static inline void partial_rho(const complex128* __restrict__ s, const std::size_t num_targets, const std::size_t s1, const std::size_t s2, const std::size_t u0, const std::size_t u1, double* __restrict__ out){
     if (num_targets == 1){
         double r00 = 0.0, r11 = 0.0, rr = 0.0, ri = 0.0;
@@ -126,6 +193,20 @@ static inline void partial_rho(const complex128* __restrict__ s, const std::size
     std::copy(v, v+ 16, out);
 }
 
+/**
+ * Function that builds the reduced density matrix of the target qubit(s) from the summed partial_rho values
+ *
+ * Inputs:
+ *      num_targets : const std::size_t
+ *          Number of target qubits (1 or 2)
+ *      v : const double*
+ *          Summed partial_rho output of all threads of the group (4 or 16 values, same layout)
+ *      rho : complex128*
+ *          Output reduced density matrix (2x2 or 4x4, row-major, Hermitian)
+ *
+ * Returns:
+ *      None
+ */
 static inline void rho_from_sum(const std::size_t num_targets, const double* v, complex128* rho){
     if (num_targets == 1){
         rho[0] = complex128(v[0], 0.0);
@@ -152,6 +233,24 @@ static inline void rho_from_sum(const std::size_t num_targets, const double* v, 
     rho[15] = complex128(v[3], 0.0);
 }
 
+/**
+ * Function that samples one Kraus operator of the channel and fuses it with the gate: A = K_c U / sqrt(p_c) with p_c = Tr(K_c^dagger K_c rho)
+ *
+ * Inputs:
+ *      channel : const KrausChannel&
+ *          Kraus channel of the instruction (num_targets 1 or 2)
+ *      rho : const complex128*
+ *          Reduced density matrix of the target qubit(s) after the gate (U rho U^dagger), row-major
+ *      gate : const complex128*
+ *          Gate matrix U (d x d, row-major, d = 2^num_targets)
+ *      engine : std::mt19937_64&
+ *          RNG engine of the trajectory; every thread of a group holds an identical engine and the same rho, so all threads draw the same operator
+ *      A : complex128*
+ *          Output matrix (d x d, row-major) to apply to the statevector
+ *
+ * Returns:
+ *      None
+ */
 static inline void select_operator(const KrausChannel& channel, const complex128* __restrict__ rho, const complex128* __restrict__ gate, std::mt19937_64& engine, complex128* __restrict__ A){
     const std::size_t d = std::size_t{1} << channel.num_targets;
     std::vector<double> probs_list;
@@ -165,6 +264,28 @@ static inline void select_operator(const KrausChannel& channel, const complex128
     }
 }
 
+/**
+ * Function that applies a 2x2 or 4x4 matrix inplace to the pairs (1 target) or quads (2 targets) with index in [u0, u1)
+ *
+ * Inputs:
+ *      s : complex128*
+ *          Pointer to the statevector
+ *      num_targets : const std::size_t
+ *          Number of target qubits (1 or 2)
+ *      s1 : const std::size_t
+ *          Stride 2^q of the first target qubit (qubits[0])
+ *      s2 : const std::size_t
+ *          Stride of the second target qubit (unused for 1 target)
+ *      u0 : const std::size_t
+ *          First pair/quad index of this thread
+ *      u1 : const std::size_t
+ *          End (exclusive) of the pair/quad index range of this thread
+ *      A : const complex128*
+ *          Matrix to apply (row-major, local basis as in partial_rho)
+ *
+ * Returns:
+ *      None
+ */
 static inline void apply_range(complex128* __restrict__ s, const std::size_t num_targets, const std::size_t s1, const std::size_t s2, const std::size_t u0, const std::size_t u1, const complex128* __restrict__ A){
     if (num_targets == 1){
         const double a00_r = A[0].real(), a00_i = A[0].imag(), a01_r = A[1].real(), a01_i = A[1].imag();
@@ -224,6 +345,17 @@ static inline void apply_range(complex128* __restrict__ s, const std::size_t num
     }
 }
 
+/**
+ * Function that counts the CPUs in a Linux CPU list file (sysfs format such as "0-3,8-11")
+ *
+ * Inputs:
+ *      path : const char*
+ *          Path of the CPU list file
+ *
+ * Returns:
+ *      unsigned
+ *          Number of CPUs in the list, or 0 if the file cannot be opened
+ */
 static inline unsigned read_count_from_list(const char* path){
     FILE* f = std::fopen(path, "r");
     if (f == nullptr){
@@ -250,6 +382,22 @@ static inline unsigned read_count_from_list(const char* path){
     return count;
 }
 
+/**
+ * Function that chooses the number of threads that share one trajectory (group size) from the L3 cache available per core
+ *
+ * Inputs:
+ *      num_qubits : const std::size_t
+ *          Total number of qubits in the circuit
+ *      thread_count : const unsigned
+ *          Total number of threads
+ *
+ * Returns:
+ *      unsigned
+ *          Group size. On Linux, with D = number of CPUs in NUMA node 0 (thread_count if unknown or larger): the smallest divisor of D
+ *          whose share of L3 (gs * L3 size / CPUs sharing the L3 of cpu 0) holds 24 bytes per amplitude (statevector and accumulator),
+ *          or D if no divisor is large enough. 1 if the L3 size or its CPU list cannot be read, and always on other systems.
+ *          The result is not adapted to thread_count or the number of trajectories; fit_group_size does that.
+ */
 static inline unsigned auto_group_size(const std::size_t num_qubits, const unsigned thread_count){
 #if !defined(__linux__)
     // Cache and NUMA detection below uses glibc sysconf and Linux sysfs. Elsewhere (macOS, Windows): one thread per trajectory.
@@ -279,11 +427,11 @@ static inline unsigned auto_group_size(const std::size_t num_qubits, const unsig
 }
 
 /**
- * Struct to store noise instructions for an instruction
+ * Struct that holds the noise data of one instruction for the trajectory loop
  */
 struct NoiseInstruction{
-    const KrausChannel* channel = nullptr;
-    std::array<complex128, 16> gate{}; 
+    const KrausChannel* channel = nullptr;      // Kraus channel in NoisePlan::channels; num_targets == 0 marks a noiseless instruction (applied by its gate function)
+    std::array<complex128, 16> gate{};          // Gate matrix (d x d, row-major, d = 2^num_targets) fused with the sampled Kraus operator; unused when noiseless
 };
 
 /**
@@ -295,7 +443,11 @@ struct NoiseInstruction{
  * 
  * Returns:
  *      std::vector<GateFunction>
- *          Function that applies the gate for instruction g at position p
+ *          Gate functions, entry g applies instruction g
+ *
+ * Throws:
+ *      std::invalid_argument
+ *          - An instruction's gate name is not in gate_function_mapper
  */
 static inline std::vector<GateFunction> resolve_gate_functions(const std::vector<ItemEntry>& instruction_list){
     const auto gate_map = gate_function_mapper();
@@ -312,17 +464,17 @@ static inline std::vector<GateFunction> resolve_gate_functions(const std::vector
 }
 
 /**
- * Functio that computes the matrix for a gate on the target qubit(s) by applying the gate function to basis states
+ * Function that computes the matrix of a named gate on its target qubit(s) by applying the gate function to each basis state
  * 
  * Inputs:
  *      gate_function : const GateFunction
  *          Function to apply the gate
  *      instruction : const ItemEntry&
- *          Reference to the instruction
+ *          Reference to the instruction (a named gate, not "unitary")
  *      num_targets : const std::size_t
- *          Number of target qubits
+ *          Number of target qubits (1 or 2)
  *      U : complex128*
- *          Pointer to the gate unitary
+ *          Output buffer for the gate matrix (2^num_targets x 2^num_targets, row-major); local basis bit 0 = qubits[0], bit 1 = qubits[1]
  * 
  * Returns:
  *      None
@@ -424,6 +576,40 @@ static inline unsigned fit_group_size(unsigned group_size, const unsigned thread
     return group_size;
 }
 
+/**
+ * Function that runs MCWF trajectories on groups of threads and passes the per-basis-state sum of the trajectory probabilities to a sink
+ *
+ * The thread_count threads form thread_count / group_size groups (threads left over idle during the trajectories). Group g runs the trajectories
+ * t = g, g + num_groups, ... Trajectory t starts from |0...0> with the RNG seed 42 + seed_offset + t. Noiseless instructions are applied by one thread
+ * of the group with the gate function; for noisy instructions the group computes the reduced density matrix after the gate, samples a Kraus operator
+ * and applies the fused (K_c U) / sqrt(p_c) on all its threads. Every group allocates a statevector and an accumulator of 2^num_qubits entries.
+ *
+ * Template parameters:
+ *      Sink : callable as sink(std::size_t i, double sum), called exactly once per basis index i, concurrently from the OpenMP threads
+ *
+ * Inputs:
+ *      instruction_list : const std::vector<ItemEntry>&
+ *          Reference to the instructions of the circuit
+ *      gate_functions : const std::vector<GateFunction>&
+ *          Gate function of each instruction (NoisePlan::gate_functions)
+ *      noise_instructions : const std::vector<NoiseInstruction>&
+ *          Kraus channel and gate matrix of each instruction (NoisePlan::noise_instructions)
+ *      num_qubits : const std::size_t
+ *          Total number of qubits in the circuit
+ *      num_trajectories : const unsigned
+ *          Number of trajectories to run
+ *      seed_offset : const unsigned
+ *          Index of the first trajectory; trajectory t uses the seed 42 + seed_offset + t
+ *      thread_count : const unsigned
+ *          Total number of threads
+ *      group_size : unsigned
+ *          Threads per trajectory, clamped to [1, thread_count]
+ *      sink : Sink
+ *          Receives, for each basis index i, the sum over all trajectories of |psi_i|^2 (not averaged)
+ *
+ * Returns:
+ *      None
+ */
 template<typename Sink>
 static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned seed_offset, const unsigned thread_count, unsigned group_size, Sink sink){
     const std::size_t dim = std::size_t{1} << num_qubits;
@@ -514,7 +700,29 @@ static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_l
 }
 
 /**
- * Shared memory MCWF: all trajectories in this process, averaged into the statevector array (seeds 42 + t)
+ * Function that runs all MCWF trajectories in this process (shared memory solver, seeds 42 + t) and adds the trajectory-averaged probabilities to state
+ *
+ * Inputs:
+ *      instruction_list : const std::vector<ItemEntry>&
+ *          Reference to the instructions of the circuit
+ *      gate_functions : const std::vector<GateFunction>&
+ *          Gate function of each instruction (NoisePlan::gate_functions)
+ *      noise_instructions : const std::vector<NoiseInstruction>&
+ *          Kraus channel and gate matrix of each instruction (NoisePlan::noise_instructions)
+ *      state : complex128*
+ *          Output array of 2^num_qubits entries. The averaged probability of basis state i is added (+=) to the real part of state[i],
+ *          so the array must be zero on entry; imaginary parts are left unchanged
+ *      num_qubits : const std::size_t
+ *          Total number of qubits in the circuit
+ *      num_trajectories : const unsigned
+ *          Number of trajectories (must be > 0)
+ *      thread_count : const unsigned
+ *          Total number of threads
+ *      group_size : const unsigned
+ *          Threads per trajectory (see fit_group_size)
+ *
+ * Returns:
+ *      None
  */
 static inline void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, complex128* __restrict__ state, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned thread_count, const unsigned group_size){
     const double averaging_factor = 1.0 / static_cast<double>(num_trajectories);

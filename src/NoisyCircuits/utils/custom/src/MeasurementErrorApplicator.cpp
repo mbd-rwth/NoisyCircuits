@@ -23,8 +23,9 @@
  *          A vector of real valued (double) matrices that contain the measurement error operators.
  * 
  * Notes:
- *      The input dictionary is a python dictionary whose key-value pairs are qubit_number-measurement_noise (see _extract_measurement_errors method in BuildQubitGateModel.py for more information). The dictionary keys must always be in the ascending order of the qubit numbers.
- *      The return is a vector of real matrices that shift the probabilities according to the observed behaviour of quantum hardware. The index of this vector corresponds to the qubit number and the matrix is the measurement noise.
+ *      The input dictionary maps a qubit to its 2x2 measurement error matrix (see _extract_measurement_errors method in BuildQubitGateModel.py for more information).
+ *      The keys are not used for indexing: the matrices are stored in dictionary iteration order, and apply_measurement_error pairs them by position with qubit_list.
+ *      apply_readout_error (HelperFunctions.py) passes the keys 0..m-1 in this order, one per measured qubit.
  */
 std::vector<real_matrix> get_measurement_error_matrices(const py::dict& noise_dictionary){
     std::vector<real_matrix> noise_matrix_list;
@@ -46,17 +47,17 @@ std::vector<real_matrix> get_measurement_error_matrices(const py::dict& noise_di
 }
 
 /**
- * Function that applies the single qubit measurement noise operator inplace to the probabilities of the simulated quantum circuit.
+ * Function that applies the single qubit measurement noise operator inplace to the probabilities of the measured qubits.
  * 
  * Inputs:
  *      probabilities : double*
- *          Pointer to the probabilities of the quantum circuit
+ *          Pointer to the probabilities of the measured qubits (2^num_qubits entries)
  *      measurement_noise_operator : real_matrix
- *          Single qubit measurement noise operator.
+ *          Single qubit measurement noise operator M (2x2): the new probability of bit value r is M[r][0] * p(0) + M[r][1] * p(1).
  *      qubit : const int
- *          Qubit index
+ *          Bit position of the qubit in the probability array
  *      num_qubits : const std::size_t
- *          Total number of qubits in the circuit.
+ *          Number of measured qubits (the probability array has 2^num_qubits entries).
  *      num_threads : const unsigned int
  *          Number of threads to distribute the computation
  * 
@@ -87,18 +88,21 @@ static inline void apply_measurement_error_for_qubit(double * __restrict__ proba
  * Inputs:
  *      num_qubits : std::size_t
  *          Number of qubits being measured in the circuit
- *      probabilities_array : py_array_t<double>&
- *          numpy array containing the probabilities of the simulated quantum circuit
+ *      probabilities_array : py::array_t<double>&
+ *          numpy array containing the probabilities of the measured qubits
  *      qubit_list : std::vector<int>&
- *          Vector containing the indices of the qubits being measured
+ *          Vector containing the bit positions of the measured qubits in the probability array
  *      measurement_matrices : std::vector<real_matrix>&
  *          Vector containing the measurement error matrices for the measured qubits
+ * 
+ * Returns:
+ *      None
  * 
  * Throws:
  *      std::invalid_argument
  *          - Probability array does not contain 2^m entries for m measured qubits
  *          - Fewer readout error matrices were retrieved compared to the number of measured qubits
- *          - When a measured qubit index is out of bounds.
+ *          - When a measured qubit position is not in [0, num_qubits).
  */
 static inline void perform_feasibility_checks(std::size_t num_qubits, py::array_t<double>& probabilities_array, std::vector<int>& qubit_list, std::vector<real_matrix>& measurement_matrices){
     const std::size_t dim = std::size_t{1} << num_qubits;
@@ -120,18 +124,22 @@ static inline void perform_feasibility_checks(std::size_t num_qubits, py::array_
  * 
  * Inputs:
  *      probabilities_array : py::array_t<double>
- *          numpy array containing the probabilities of the simulated quantum circuit
+ *          Contiguous float64 numpy array with the 2^num_qubits probabilities of the measured qubits, modified inplace
  *      measurement_noise : py::dict
- *          Noise dictionary from python containing single qubit measurement error matrices.
+ *          Noise dictionary from python containing single qubit measurement error matrices; the matrices are paired with qubit_list by position (dictionary order)
  *      qubit_list : py::list
- *          List of qubits that are measured.
+ *          Bit positions of the measured qubits in the probability array
  *      num_qubits : std::size_t
- *          The total number of qubits in the circuit
+ *          Number of measured qubits
  *      num_threads : const unsigned int
  *          The number of threads to distribute computation
  * 
  * Returns:
  *      None
+ * 
+ * Throws:
+ *      std::invalid_argument (ValueError in python)
+ *          - See perform_feasibility_checks
  */
 void apply_measurement_error(py::array_t<double> probabilities_array, py::dict measurement_noise, py::list qubit_list, std::size_t num_qubits, cuint num_threads){
     std::vector<int> qubit_list_cpp;

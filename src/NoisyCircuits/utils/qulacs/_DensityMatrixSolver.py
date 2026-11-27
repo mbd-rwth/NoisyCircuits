@@ -3,19 +3,27 @@
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
 
 """
-This module provides the ability for the QuantumCircuit module to perform a density matrix simulation for a specific quantum circuit using qulacs as a quantum circuit simulation backend. Alternatively, the user can opt to use just this method to perform a density matrix simulation using a custom instruction set with a custom noise model for single qubit and two qubit gates, as long as the gates applied belong to the set of gates pre-defined by the QPU basis gates from the IBM Eagle/Heron QPU architectures. The measurement error is not considered in this module and is only applied from within the QuantumCircuit module. For the full application of noise information from the quantum hardware, it is recommended to run all simulations via the QuantumCircuit module. 
+This module provides the ability for the QuantumCircuit module to perform a density matrix simulation for a specific quantum circuit using Qulacs as a quantum circuit simulation backend. Alternatively, the user can opt to use just this method to perform a density matrix simulation using a custom instruction set with a custom noise model for single qubit and two qubit gates, as long as the gates applied belong to the set of gates pre-defined by the QPU basis gates from the IBM Eagle/Heron QPU architectures. The measurement error is not considered in this module and is only applied from within the QuantumCircuit module. For the full application of noise information from the quantum hardware, it is recommended to run all simulations via the QuantumCircuit module.
+
+Each instruction is a list ``[gate_name, qubits, parameter]``. Single-qubit gates repeat the qubit (``["rx", [0, 0], np.pi]``), two-qubit gates list control and target (``["cz", [0, 1], 0]``), and the parameter is the rotation angle in radians or 0 for gates without a parameter.
 
 Example:
     >>> import numpy as np
-    >>> from NoisyCircuits.utils.DensityMatrixSolver import DensityMatrixSolver
-    >>> instruction_list = []
-    >>> instruction_list.append(["rx", [0], np.pi])
-    >>> instruction_list.append(["ecr", [0, 1], None])
+    >>> from NoisyCircuits.utils.qulacs import DensityMatrixSolver
+    >>> p = 0.1
+    >>> bit_flip = [np.sqrt(1 - p) * np.eye(2), np.sqrt(p) * np.array([[0, 1], [1, 0]])]
+    >>> single_qubit_noise = {0: {"rx": bit_flip}, 1: {"rx": bit_flip}}
+    >>> two_qubit_noise = {"cz": {(0, 1): [np.eye(4)]}}
+    >>> instruction_list = [["rx", [0, 0], np.pi], ["cz", [0, 1], 0]]
     >>> solver = DensityMatrixSolver(num_qubits=2, single_qubit_noise=single_qubit_noise, two_qubit_noise=two_qubit_noise, instruction_list=instruction_list, num_cores=1)
-    >>> solver.solve(qubits=[0,1])
-    [0.45, 0.45, 0.05, 0.05]
+    >>> np.round(solver.solve(qubits=[0, 1]), 6)
+    array([0.1, 0.9, 0. , 0. ])
+    >>> np.round(solver.solve(qubits=[0]), 6)
+    array([0.1, 0.9])
 
-This module contains only one class `DensityMatrixSolver` which has only one callable function `solve(qubits)` whose arguements are the qubits that are to be measured.
+The output of `solve(qubits=[0, 1])` is in little-endian order (index 1 means qubit 0 in state 1 and qubit 1 in state 0).
+
+This module contains only one class `DensityMatrixSolver` which has only one callable function `solve(qubits)` whose argument is the list of qubits to be measured.
 """
 
 from qulacs import QuantumCircuit, DensityMatrix
@@ -42,14 +50,18 @@ class DensityMatrixSolver:
         ----------
         num_qubits : int
             Number of qubits in the circuit.
-        single_qubit_noise :dict
-            Noise instructions for single qubit gates for all qubits used.
+        single_qubit_noise : dict
+            Noise instructions for single qubit gates, ``{qubit: {gate_name: [2x2 Kraus operators]}}``.
         two_qubit_noise : dict
-            Noise instructions for entangling gates for all qubits used.
+            Noise instructions for two qubit gates, ``{gate_name: {(q1, q2): [4x4 Kraus operators]}}``. The Kraus operators are little-endian: ``q1`` is the least significant bit of the matrix index.
         instruction_list : list
             List of instructions to be executed on the circuit.
         num_cores : int
-            Number of CPU cores to be used for the simulation.
+            Number of threads requested for the simulation. The value is only written to the QULACS_NUM_THREADS environment variable; it is not passed to Qulacs directly.
+
+        Notes
+        -----
+        Every gate in the instruction list except "unitary" must have noise operators for its qubit (single qubit gates) or its ordered qubit pair (two qubit gates); otherwise `solve` raises a KeyError.
         """
         self.num_qubits = num_qubits
         self.single_qubit_noise = single_qubit_noise
@@ -68,12 +80,12 @@ class DensityMatrixSolver:
         Parameters
         ----------
         qubits : list[int]
-            List of qubits to be measured.
-        
+            List of qubits to be measured. All other qubits are traced out.
+
         Returns
         -------
         np.ndarray[np.float64]
-            Probabilities of measuring each qubit in the computational basis.
+            Joint probability distribution of the measured qubits (2^len(qubits) entries) in little-endian order over the measured qubits sorted in ascending order: the lowest measured qubit is the least significant bit. The order of the entries in `qubits` does not change the output.
         """
         circuit = QuantumCircuit(self.num_qubits)
         state = DensityMatrix(self.num_qubits)

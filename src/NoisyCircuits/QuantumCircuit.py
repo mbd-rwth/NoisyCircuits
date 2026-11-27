@@ -7,18 +7,20 @@ This module allows users to create and simulate quantum circuits with noise mode
 
 Example:\n
     >>> from NoisyCircuits.QuantumCircuit import QuantumCircuit
-    >>> circuit = QuantumCircuit(num_qubits=3, noise_model=my_noise_model, backend_qpu_type='Heron', use_fractional=True, sim_backend="custom", threshold=1e-8, verbose=False) # Using the default value for basis_gates --> basis gates of the Heron QPU.
-    >>> circuit.h(0)
-    >>> circuit.cx(0, 1)
-    >>> circuit.cx(1, 2)
-    >>> circuit.run_with_density_matrix(qubits=[0, 1, 2]) # Executes the circuit using the density matrix solver
-    [0.39841323, 0.00300163, 0.09303931, 0.00615167, 0.00616272, 0.09281154, 0.00300024, 0.39741967]
-    >>> circuit.execute(qubits=[0, 1, 2]) # Executes the circuit using the Monte-Carlo Wavefunction method
-    [0.39748485, 0.0037614 , 0.09168292, 0.00799886, 0.00746056, 0.09156762, 0.00367236, 0.39637143]
-    >>> circuit.run_pure_state(qubits=[0, 1, 2], num_cores=2, return_statevector=False) # Executes the circuit using the pure state solver to return probabilities
-    [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5]
-    >>> circuit.run_pure_state(qubits=[0, 1, 2], num_cores=2, return_statevector=False) # Executes the circuit using the pure state solver to return amplitudes
-    [0.7071067811865475 + 0j, 0 + 0j, 0 + 0j, 0 + 0j, 0 + 0j, 0 + 0j, 0 + 0j, 0.7071067811865475 + 0j]
+    >>> # my_noise_model: raw noise model dictionary, e.g. from NoisyCircuits.utils.GetNoiseModel or CreateNoiseModel
+    >>> circuit = QuantumCircuit(num_qubits=3, noise_model=my_noise_model, backend_qpu_type="heron", use_fractional=True, sim_backend="custom", threshold=1e-8, verbose=False) # basis gates and gate decomposition come from backend_qpu_type (here: the Heron QPU)
+    >>> circuit.H(0)
+    >>> circuit.CX(0, 1)
+    >>> circuit.CX(1, 2)
+    >>> probs = circuit.run_with_density_matrix(qubits=[0, 1, 2]) # density matrix solver, noisy probabilities incl. readout error
+    >>> probs.shape
+    (8,)
+    >>> probs = circuit.execute(qubits=[0, 1, 2], num_trajectories=100, num_cores=2) # Monte-Carlo wavefunction method, noisy probabilities incl. readout error
+    >>> probs = circuit.run_pure_state(qubits=[0, 1, 2], num_cores=2, return_statevector=False) # noiseless probabilities, approx. [0.5, 0, 0, 0, 0, 0, 0, 0.5]
+    >>> state = circuit.run_pure_state(qubits=[0, 1, 2], num_cores=2, return_statevector=True) # noiseless statevector (8 amplitudes, |000> and |111> with magnitude 1/sqrt(2), up to a global phase)
+    >>> circuit.shutdown() # stops Ray (only started for the pennylane, qiskit and qulacs backends)
+
+All results are ordered big-endian over the sorted measured qubits: the lowest qubit index is the most significant bit.
 """
 
 import numpy as np
@@ -40,9 +42,9 @@ warnings.filterwarnings("ignore", category=np.exceptions.ComplexWarning)
 
 class QuantumCircuit:
     r"""
-    This class allows a user to create a quantum circuit with error model from IBM machines (or an available CSV data file with the machine calibration data) where selected gates (both parameterized and non-parameterized) are implemented as methods. The gate decomposition uses the basis gates of the IBM Eagle (:math:`\sqrt{X}`, :math:`X`, :math:`R_Z(\theta)` and :math:`ECR`) / Heron (:math:`\sqrt{X}`, :math:`X`, :math:`R_Z(\theta)`, :math:`R_X(\theta)`, :math:`CZ` and :math:`RZZ(\theta)`) QPUs. Users can use custom gate decompositions/basis gates by utilizing the OpenQasm 3.0 data format to read-in quantum circuits.
+    This class allows a user to create a quantum circuit with error model from IBM machines (or an available CSV data file with the machine calibration data) where selected gates (both parameterized and non-parameterized) are implemented as methods. The gate decomposition uses the basis gates of the IBM Eagle (:math:`\sqrt{X}`, :math:`X`, :math:`R_Z(\theta)` and :math:`ECR`) / Heron (:math:`\sqrt{X}`, :math:`X`, :math:`R_Z(\theta)`, :math:`R_X(\theta)`, :math:`CZ` and :math:`RZZ(\theta)`) QPUs. Circuits can also be read from OpenQASM 3.0 files (see :meth:`read_openqasm`); such a file must only use the basis gates of the selected QPU. Other QPUs and basis gate sets are registered with :func:`NoisyCircuits.utils.GateSet.use_basis_gate_set` (see Notes).
 
-    Currently, it is only possible to apply a limited selection of single and two-qubit gates to the circuit simulation (except when imported via OpenQasm). For a full list of supported gates, please refer to the Decomposition :func:`NoisyCircuits.utils.Decomposition` class documentation.
+    Currently, it is only possible to apply a limited selection of single and two-qubit gates to the circuit simulation (except when imported via OpenQasm). Gate methods (``H``, ``CX``, ``RY``, ...) are provided by the gate decomposer of the selected QPU; for a full list of supported gates, please refer to the :class:`NoisyCircuits.utils.Decomposition.Decomposition` class documentation.
 
     Parameters
     -----------
@@ -51,36 +53,69 @@ class QuantumCircuit:
     noise_model : dict
         A dictionary containing the raw noise model for the quantum circuit.
     backend_qpu_type : str
-        The QPU architecture to use. Supported options are eagle and heron. (Defaults to heron)
+        The QPU architecture to use: a key of the registered basis gate sets (``basis_gate_set``), compared case-insensitively. Built-in options are "eagle" and "heron". (Defaults to heron)
     use_fractional : bool
         A flag to determine whether to use fractional gates or not. Applicable to QPUs which allow fractional gates (Defaults to True)
     sim_backend : str
-        The simulation backend to use for propogating the quantum circuit. Supported options are custom, pennylane, qiskit and qulacs. (Defaults to custom)
+        The simulation backend to use for propagating the quantum circuit. Supported options are custom, pennylane, qiskit and qulacs, compared case-insensitively. (Defaults to custom)
     threshold : float
         The threshold for pruning errors in the noise model. (Defaults to 1e-12)
     verbose : bool
         Whether to print verbose output during the noise model construction. (Defaults to True)
+    qubit_layout : str | list[int] | None
+        Physical qubits of the device used for the circuit. None uses the physical qubits 0 to num_qubits-1. A list of num_qubits distinct physical qubits maps logical qubit i to qubit_layout[i]. A string ("nearest_neighbour" or "all_to_all") selects the qubits with the qubit layout optimizer (``QubitLayoutOptimizer``). (Defaults to None)
+    layout_optimization_time_limit : float
+        Time limit in seconds for the qubit layout optimizer. Only used when qubit_layout is a string. (Defaults to 60.0)
+    layout_optimization_error_cutoff : float | dict | None
+        Error cutoff used by the qubit layout optimizer to exclude qubits and couplers. A float applies to the single qubit, two qubit and readout errors; a dict with the keys "single", "double" and/or "readout" sets them separately; None disables the cutoff. Values must lie in [0, 1]. Only used when qubit_layout is a string. (Defaults to 0.25)
+
+    Attributes
+    ----------
+    qubit_layout : list[int]
+        Physical qubit of the device for each logical qubit (logical qubit i is qubit_layout[i]).
+    optimal_layout : bool | None
+        Whether the qubit layout optimizer completed its search (True) or stopped at the time limit (False). None when qubit_layout was not given as a string.
+    excluded_couplers : list[tuple[int, int]]
+        Couplers between logical qubits that were excluded by the error cutoff of the layout optimizer and removed from the connectivity. Empty when qubit_layout was not given as a string.
+    measurement_error : dict
+        Readout error model of each logical qubit.
+    connectivity : dict
+        Connectivity map of the logical qubits used for routing two qubit gates.
 
     Raises
     -------
-    TypeError : 
+    TypeError
         - num_qubits must be an integer.
         - noise_model must be a dictionary.
         - backend_qpu_type must be a string.
-        - basis_gates must be a list of list of strings.
         - use_fractional must be a boolean.
         - sim_backend must be a string.
         - threshold must be a float.
         - verbose must be a boolean.
-    ValueError :
+        - qubit_layout must be a list of integers, a string or None.
+        - layout_optimization_time_limit must be a float or int.
+        - layout_optimization_error_cutoff must be a float, dict or None.
+    ValueError
         - num_qubits must be a positive integer.
-        - backend_qpu_type must be one of the supported QPU architectures.
+        - backend_qpu_type must be one of the registered QPU architectures.
         - sim_backend must be one of the supported simulation backends.
         - threshold must be between 0 and 1 (exclusive).
+        - qubit_layout string must be "nearest_neighbour" or "all_to_all"; a qubit_layout list must contain num_qubits distinct non-negative qubit indices.
+        - layout_optimization_time_limit must be positive.
+        - layout_optimization_error_cutoff contains unknown keys or values outside [0, 1].
+        - The device has fewer usable qubits than num_qubits (layout optimizer).
+        - The noise model has no data for qubits of the layout, or no data for the basis gates of the QPU.
+        - The qubits of the layout are not connected on the device.
+
+    Warns
+    -----
+    RuntimeWarning
+        When no gate decomposition exists for the selected QPU. Gate methods are then unavailable and the circuit must be imported with :meth:`read_openqasm`.
 
     Notes
     -----
-    - For using a different backend QPU, write in the basis gate set of the QPU in the arguement and leave the `backend_qpu_type` empty to let it default to "heron" but the customized basis gate set is given priority.
+    - To use a different QPU, register its basis gates (and optionally a gate decomposition class) with the context manager :func:`NoisyCircuits.utils.GateSet.use_basis_gate_set`, e.g. ``use_basis_gate_set({"my_qpu": {"basis_gates": [["x", "sx", "rz"], ["cz"]], "gate_decomposition": None}})``, and create the circuit inside the ``with`` block with ``backend_qpu_type="my_qpu"`` (lower-case key).
+    - Changing ``basis_gates`` after construction does not rebuild the noise model or the gate decomposer.
     """
     available_sim_backends = ["custom", "pennylane", "qiskit", "qulacs"]
 
@@ -98,7 +133,7 @@ class QuantumCircuit:
                 layout_optimization_error_cutoff : float | dict | None = 0.25
             )->None:
         """
-        Initializes the QuantumCircuit with the specified number of qubits, noise model, number of trajectories for Monte-Carlo simulation, and threshold for noise application.
+        Initializes the QuantumCircuit: validates the arguments, selects the qubit layout, builds the noise model and creates the gate decomposer of the selected QPU.
         """
         if not isinstance(num_qubits, int):
             raise TypeError("num_qubits must be an integer.")
@@ -205,17 +240,21 @@ class QuantumCircuit:
             ----------
             noise_model : dict
                 The raw, unprocessed noise model provided as a parsable dictionary.
-            qubit_list : str | list[int] | None
-                None, a list of physical qubits on the device or one of the allowed qubit interactions ("nearest_neighbour" or "all_to_all")
+            qubit_layout : str | list[int] | None
+                None (physical qubits 0 to num_qubits-1), a list of physical qubits on the device or one of the allowed qubit interactions ("nearest_neighbour" or "all_to_all") for the qubit layout optimizer.
             layout_opt_time_limit : float
-                Maximum allocated time for qubit layout optimization.
+                Maximum allocated time in seconds for qubit layout optimization.
             layout_opt_error_cutoff : float | dict | None
-                Error threshold to discard qubits and/or qubit couplers.
+                Error threshold to discard qubits and/or qubit couplers during qubit layout optimization.
     
             Returns
             -------
-            tuple[dict, dict, dict, dict, list[tuple[int]]]
-                The post-processed single qubit and two qubit noise models, the measurement error model, qubit layout connectivity map and the qubit coupling map.
+            tuple[dict, dict, dict, dict, list[tuple[int, int]]]
+                The post-processed single qubit and two qubit noise models, the measurement error model, qubit layout connectivity map and the qubit coupling map, all in logical qubit indices.
+
+            Notes
+            -----
+            Sets the attributes ``optimal_layout``, ``qubit_layout`` and ``excluded_couplers``. Excluded couplers are removed from the returned connectivity map and coupling map.
             """
             self.optimal_layout = None
             excluded_couplers = []
@@ -261,7 +300,7 @@ class QuantumCircuit:
     def sim_backend(self,
                     backend:str)->None:
         """
-        Setter for the _sim_backend attribute and updates the solver modules.
+        Setter for the _sim_backend attribute; loads the solver module of the selected backend. If the backend is already selected, a message is printed and nothing changes.
 
         Parameters
         -----------
@@ -290,12 +329,22 @@ class QuantumCircuit:
                     name: str
                     ) -> Callable:
         """
-        Delegate unknown attributes/methods to the selected methods class.
+        Delegates unknown attributes and methods to the gate decomposer of the selected QPU (e.g. the gate methods ``H``, ``CX`` and the ``instruction_list``).
+
+        Parameters
+        ----------
+        name : str
+            Name of the attribute or method.
 
         Returns
         -------
-        Callable
-            The method corresponding to the gate name if it exists in the gate decomposer, otherwise raises an AttributeError.
+        Any
+            The attribute of the gate decomposer: a gate method or another attribute such as ``instruction_list``.
+
+        Raises
+        ------
+        AttributeError
+            If the gate decomposer has no attribute of that name, or no gate decomposer exists for the selected QPU.
         """
         if name is not None:
             return getattr(self._gate_decomposer, name)
@@ -328,6 +377,10 @@ class QuantumCircuit:
         ------
         TypeError
             If basis_gates is not a list of lists of strings.
+
+        Notes
+        -----
+        Setting the basis gates after construction does not rebuild the noise model or the gate decomposer.
         """
         if not isinstance(basis_gates, list) or any(not isinstance(sublist, list) for sublist in basis_gates) or any(not all(isinstance(gate, str) for gate in sublist) for sublist in self.basis_gates):
             raise TypeError("basis_gates must be a list of lists of strings.")
@@ -335,7 +388,7 @@ class QuantumCircuit:
 
     def refresh(self):
         """
-        Resets the quantum circuit by clearing the instruction list and qubit-to-instruction mapping.
+        Resets the quantum circuit by clearing the instruction list.
         """
         self._gate_decomposer.instruction_list = []
 
@@ -348,13 +401,14 @@ class QuantumCircuit:
 
         Parameters
         ----------
-        instruction_list : list[str, tuple[int], float]
-            Instructions to build the quantum circuit for simulation with gate name, qubit indices and parameters retreived from an OpenQASM File.
+        instruction_list : list[str, tuple[int], float | np.ndarray]
+            Instructions to build the quantum circuit for simulation with gate name, qubit indices and parameters (a float, or the matrix of a "unitary" instruction) retrieved from an OpenQASM File.
 
         Raises
         ------
         ValueError
-            If any gates or qubit pairs in qubit couplers used in the quantum circuit are not supported by the noise model.
+            - If any qubit index is outside 0 to num_qubits-1.
+            - If any gates or qubit pairs in qubit couplers used in the quantum circuit are not supported by the noise model.
         """
         problems = []
         for gate, qubits, _ in instruction_list:
@@ -392,14 +446,27 @@ class QuantumCircuit:
                     append_to_circuit:bool=False
                     ) -> None:
         """
-        Reads an OpenQASM 3.0 file and adds the required instructions to build the quantum circuit.
+        Reads an OpenQASM 3.0 file and adds the required instructions to build the quantum circuit. The file must only use the basis gates of the selected QPU. Physical qubits ``$p`` in the file are mapped to the logical qubit ``qubit_layout.index(p)``.
 
         Parameters
         ----------
         file_path : str
             The path to the OpenQASM 3.0 file.
         append_to_circuit : bool, optional
-            A flag to determine whether to add the parser
+            If True, the imported instructions are appended to the existing circuit. If False, the circuit must be empty. Defaults to False.
+
+        Raises
+        ------
+        FileNotFoundError
+            If the file does not exist.
+        TypeError
+            If append_to_circuit is not a boolean.
+        NotAnEmptyCircuitError
+            If the circuit already contains instructions and append_to_circuit is False.
+        ValueError
+            - If the file contains unsupported statements or gates outside the basis gates of the QPU.
+            - If a physical qubit in the file is not part of qubit_layout.
+            - If a gate or qubit coupler is not covered by the noise model, or a qubit index is out of range.
         """
         container = self._gate_decomposer if self._gate_decomposer is not None else self
         parser = Parser(
@@ -414,6 +481,14 @@ class QuantumCircuit:
         container.instruction_list = instruction_list
 
     def read_from_qiskit(self):
+        """
+        Placeholder for importing a qiskit quantum circuit. Not implemented yet.
+
+        Raises
+        ------
+        NotImplementedError
+            Always.
+        """
         raise NotImplementedError    
     
     def _initialize_ray(self,
@@ -450,16 +525,16 @@ class QuantumCircuit:
         Parameters
         -----------
         qubits : list[int], optional
-            List of qubits to be measured. If None, all qubits will be measured.
+            List of qubits to be measured. If None, all qubits will be measured. The order of the list does not matter.
         num_trajectories : int, optional
-            The total number of trajectories to run. Defaults to 100.
+            The total number of trajectories to run (at most 65535). Defaults to 100.
         num_cores : int, optional
-            The number of CPU cores to use for parallel execution. If -1, half of all available cores will be used. Defaults to -1.
+            The number of CPU cores to use for parallel execution. If -1 or larger than the number of CPU cores (os.cpu_count()), half of all CPU cores is used. Defaults to -1.
         
         Returns
         --------
         np.ndarray[np.float64]
-            An array containing the probabilities of the executed quantum circuit.
+            Joint probability distribution of length 2**len(qubits) over the measured qubits in sorted order, big-endian (the lowest measured qubit index is the most significant bit), with the readout error applied.
 
         Raises
         -------
@@ -471,11 +546,12 @@ class QuantumCircuit:
             - Raised when qubits contains invalid qubit indices.
             - Raised when there are no instructions in the circuit to execute.
             - Raised when num_trajectories is not a positive integer.
+            - Raised when num_trajectories exceeds 65535.
             - Raised when num_cores is not a positive integer or -1.
 
         Notes
         -----
-        This method is designed for shared memory parallel execution. In case where the RAM requirements for running a single trajectory are very high or single threaded execution is too long, users may consider the `execute_mpi` method that is specifically designed for distributed memory systems (eg. HPC clusters) for faster execution.
+        This method is designed for shared memory parallel execution. In case where the RAM requirements for running a single trajectory are very high or single threaded execution is too long, users may consider :meth:`NoisyCircuits.QuantumCircuitMPI.QuantumCircuitMPI.execute`, which is specifically designed for distributed memory systems (eg. HPC clusters).
         """
         if qubits is None:
             qubits = list(range(self.num_qubits))
@@ -552,7 +628,7 @@ class QuantumCircuit:
         Returns
         --------
         np.ndarray[np.float64]
-            Probabilities of measuring each qubit in the computational basis.
+            Joint probability distribution of length 2**len(qubits) over the measured qubits in sorted order, big-endian (the lowest measured qubit index is the most significant bit), with the readout error applied.
 
         Raises
         -------
@@ -599,12 +675,12 @@ class QuantumCircuit:
                        return_statevector:bool=False
                     )->np.ndarray[np.float64] | np.ndarray[np.complex128]:
         """
-        Runs the quantum circuit with the pure state solver.
+        Runs the quantum circuit with the pure state solver. The simulation is noiseless: no gate noise and no readout error is applied.
 
         Parameters
         -----------
         qubits : list[int]
-            List of qubits to be measured.
+            List of qubits to be measured. Required, but ignored when return_statevector is True.
         num_cores : int
             The number of CPU cores to use for parallel execution. Defaults to 1.
         return_statevector : bool
@@ -613,7 +689,7 @@ class QuantumCircuit:
         Returns
         --------
         np.ndarray[np.float64] | np.ndarray[np.complex128]
-            If return_statevector is False, returns the probabilities of measuring each qubit in the computational basis. If return_statevector is True, returns the final statevector of the quantum circuit.
+            If return_statevector is False, the noiseless joint probability distribution of length 2**len(qubits) over the measured qubits in sorted order. If return_statevector is True, the final statevector of all qubits (length 2**num_qubits). Both are big-endian (the lowest qubit index is the most significant bit).
 
         Raises
         -------
@@ -680,6 +756,8 @@ class QuantumCircuit:
         ValueError: 
             - If style is not one of ['mpl', 'text'].
             - If there are no instructions in the circuit to draw.
+        KeyError:
+            - If the circuit contains a gate without a drawing rule (supported: x, sx, rz, rx, cz, ecr, rzz and unitary).
         """
         if not isinstance(style, str):
             raise TypeError("Style must be a string.")
@@ -712,7 +790,7 @@ class QuantumCircuit:
     
     def shutdown(self):
         """
-        Shutsdown the Ray parallel execution environment.
+        Shuts down the Ray parallel execution environment.
         """
         ray.shutdown()
         self._ray_initialized = False

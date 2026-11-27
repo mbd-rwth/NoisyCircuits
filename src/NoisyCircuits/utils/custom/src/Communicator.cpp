@@ -1,7 +1,22 @@
+/**
+ * This code is part of NoisyCircuits, (C) Sathyamurthy Hegde 2025, 2026
+ * 
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License.You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0 or at the root directory of this repository.
+ */
+
+/**
+ * This source code implements the MPI communication functions declared in Communicator.hpp.
+ * The circuit instructions and the noise maps are serialised into byte buffers, broadcast from the root rank and deserialised on every rank.
+ * Values are copied as raw bytes in the host representation (counts and lengths as int), so all ranks must use the same data layout.
+ */
+
 #include "Communicator.hpp"
 
 
 namespace {
+
+    // Serialisation helpers: append a value to the end of a byte buffer.
+    // Strings, vectors and matrices are written as an int count followed by their elements (a matrix row by row, each row with its own length).
 
     void append_bytes(std::vector<char>& buf, const void* p, std::size_t n){
         const char* c = static_cast<const char*>(p);
@@ -44,6 +59,10 @@ namespace {
     }
 
     // Read Data
+    /**
+     * Struct that reads values back from a byte buffer in the order and format written by the append_* helpers.
+     * offset is the position of the next byte to read; there are no bounds checks, so the buffer must come from the matching pack function.
+     */
     struct Reader{
         const std::vector<char>& buf;
         std::size_t offset = 0;
@@ -110,6 +129,7 @@ namespace {
 
     // Pack top-level data
 
+    // Serialise the instruction list: count, then per instruction gate_name, qubits, params and unitary_matrix
     std::vector<char> pack_items(const std::list<ItemEntry>& instructions){
         std::vector<char> buf;
         append_int(buf, static_cast<int>((instructions.size())));
@@ -122,6 +142,7 @@ namespace {
         return buf;
     }
 
+    // Append one single-qubit noise map: number of entries, then per entry the gate name and its Kraus operators
     void append_noise_map(std::vector<char>& buf, const noise_map& map){
         append_int(buf, static_cast<int>(map.size()));
         for (const auto& [key, mats] : map){
@@ -130,6 +151,7 @@ namespace {
         }
     }
 
+    // Serialise the per-qubit single-qubit noise maps: number of qubits, then one noise map per qubit in vector order
     std::vector<char> pack_noise_map(const std::vector<noise_map> maps){
         std::vector<char> buf;
         append_int(buf, static_cast<int>(maps.size()));
@@ -139,6 +161,7 @@ namespace {
         return buf;
     }
 
+    // Serialise the two-qubit noise map: per gate name the number of qubit pairs, then per pair (first, second) and its Kraus operators
     std::vector<char> pack_noise_map2q(const noise_map2q map2q){
         std::vector<char> buf;
         append_int(buf, static_cast<int>(map2q.size()));
@@ -156,6 +179,7 @@ namespace {
 
 
     // Unpack all objects
+    // Each unpack function is the inverse of the pack/append function of the same type.
     std::list<ItemEntry> unpack_items(const std::vector<char>& raw){
         Reader r{raw};
         std::list<ItemEntry> instructions;
@@ -210,6 +234,7 @@ namespace {
     }
 
     // Broadcast a single packed buffer
+    // Collective: root sends its buffer size and content; the other ranks receive into a resized copy of buf. Returns root's buffer on every rank.
     std::vector<char> bcast_buffer(std::vector<char> buf, int root, MPI_Comm comm){
         int rank;
         MPI_Comm_rank(comm, &rank);
@@ -223,6 +248,24 @@ namespace {
 }
 
 
+/**
+ * Function that broadcasts the circuit instructions and the noise maps from root to all ranks (collective over comm)
+ *
+ * Inputs:
+ *      instruction_list : std::list<ItemEntry>&
+ *          Instructions of the circuit; read on root, replaced by root's instructions on every rank (root included, by the unpacked copy)
+ *      single_qubit_instructions : std::vector<noise_map>&
+ *          Single-qubit noise maps per qubit; read on root, replaced on every rank
+ *      two_qubit_instructions : noise_map2q&
+ *          Two-qubit noise map; read on root, replaced on every rank
+ *      root : int
+ *          Rank that holds the data
+ *      comm : MPI_Comm
+ *          Communicator
+ *
+ * Returns:
+ *      None
+ */
 void broadcast_all(std::list<ItemEntry>& instruction_list, std::vector<noise_map>& single_qubit_instructions, noise_map2q& two_qubit_instructions, int root, MPI_Comm comm){
     {
         std::vector<char> buf = bcast_buffer(pack_items(instruction_list), root, comm);
@@ -238,6 +281,21 @@ void broadcast_all(std::list<ItemEntry>& instruction_list, std::vector<noise_map
     }
 }
 
+/**
+ * Function that sums the per-rank results element-wise onto root (MPI_Reduce with MPI_SUM, collective over comm)
+ *
+ * Inputs:
+ *      local_result : const std::vector<double>&
+ *          Result of this rank; must have the same size on all ranks
+ *      root : int
+ *          Rank that receives the sum
+ *      comm : MPI_Comm
+ *          Communicator
+ *
+ * Returns:
+ *      std::vector<double>
+ *          Element-wise sum over all ranks on root, an empty vector on the other ranks
+ */
 std::vector<double> reduce_final_result(const std::vector<double>& local_result, int root, MPI_Comm comm){
     int rank;
     MPI_Comm_rank(comm, &rank);
@@ -248,6 +306,24 @@ std::vector<double> reduce_final_result(const std::vector<double>& local_result,
     return result;
 }
 
+/**
+ * Function that splits the trajectories over the ranks as evenly as possible
+ *
+ * Inputs:
+ *      total_trajectories : int
+ *          Total number of trajectories
+ *      num_ranks : int
+ *          Number of ranks
+ *
+ * Returns:
+ *      std::vector<int>
+ *          Trajectory count per rank: total_trajectories / num_ranks each, plus one for the first total_trajectories % num_ranks ranks
+ *
+ * Throws:
+ *      std::runtime_error
+ *          - num_ranks <= 0
+ *          - total_trajectories <= 0
+ */
 std::vector<int> distribute_trajectory(int total_trajectories, int num_ranks){
     if (num_ranks <= 0){
         throw std::runtime_error("Number of available ranks must be positive");
@@ -264,6 +340,25 @@ std::vector<int> distribute_trajectory(int total_trajectories, int num_ranks){
     return counts;
 }
 
+/**
+ * Function that sends each rank its trajectory count (MPI_Scatter, collective over comm)
+ *
+ * Inputs:
+ *      trajectory_counts : const std::vector<int>&
+ *          One trajectory count per rank (see distribute_trajectory); only read on root
+ *      root : int
+ *          Rank that holds the counts
+ *      comm : MPI_Comm
+ *          Communicator
+ *
+ * Returns:
+ *      int
+ *          Number of trajectories assigned to this rank
+ *
+ * Throws:
+ *      std::runtime_error
+ *          - On root, before the scatter, if trajectory_counts does not have one entry per rank
+ */
 int scatter_trajectory_count(const std::vector<int>& trajectory_counts, int root, MPI_Comm comm){
     int rank, num_ranks;
     MPI_Comm_rank(comm, &rank);

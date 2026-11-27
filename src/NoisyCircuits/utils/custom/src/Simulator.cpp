@@ -20,21 +20,28 @@
 
 /**
  * Function that inplace evolves the state of a quantum circuit using the pure statevector simulation
+ *
+ * The function sets state[0] = 1 and applies all instructions. From MIN_CACHE_BLOCKING_QUBITS (20) qubits on, the gates are applied with
+ * cache blocking (choose_block_qubits, apply_gates_blocked); smaller states apply the gate functions one after another on the full statevector.
  * 
  * Inputs:
  *      instruction_list : const std::vector<ItemEntry>&
- *          Reference to the vector constaining the quantum circuit instructions
+ *          Reference to the vector containing the quantum circuit instructions
  *      num_qubits : const std::size_t
  *          Total number of qubits in the circuit
  *      state : complex128*
- *          Pointer to the statevector
+ *          Pointer to the statevector of 2^num_qubits entries; must be zero on entry (the initial state |0...0> is set here)
  *      return_state : bool
- *          A flag to specify whether to return the statevector or the probabilities associated to the statevector.
+ *          If true, state holds the final statevector; if false, each entry is replaced by its probability (real part, imaginary part 0)
  *      thread_count : const unsigned int
  *          Total number of threads to distribute the computation
  * 
  * Returns:
  *      None
+ *
+ * Throws:
+ *      std::invalid_argument
+ *          - An instruction's gate is not supported (resolve_gate_functions)
  */
 void pure_state_solver(const std::vector<ItemEntry>& instruction_list, const std::size_t num_qubits, complex128* __restrict__ state, bool return_state, cuint thread_count){
     const std::vector<GateFunction> gate_functions = resolve_gate_functions(instruction_list);
@@ -62,7 +69,10 @@ void pure_state_solver(const std::vector<ItemEntry>& instruction_list, const std
 
 
 /**
- * Function that computes the fully evolved statevector for a single trajectory of the Monte-Carlo Wavefunction method
+ * Function that runs a single trajectory of the Monte-Carlo Wavefunction method on one thread and returns its probabilities
+ *
+ * The trajectory starts from |0...0>. Noisy instructions are applied with apply_noise_gate, noiseless ones with their gate function.
+ * Currently unused: the solvers run their trajectories with run_grouped_trajectories (GroupTrajectories.hpp).
  * 
  * Inputs:
  *      instruction_list : const std::vector<ItemEntry>&
@@ -70,15 +80,15 @@ void pure_state_solver(const std::vector<ItemEntry>& instruction_list, const std
  *      gate_functions : const std::vector<GateFunction>&
  *          Function that applies the gate of each instruction
  *      noise_instructions : const std::vector<NoiseInstruction>&
- *          Reference to the kraus channel and gate matrix
+ *          Reference to the kraus channel and gate matrix of each instruction
  *      num_qubits : const std::size_t
  *          Total number of qubits in the system
  *      seed : const unsigned int
- *          Unique seed value for th RNG engine
+ *          Seed of the trajectory's RNG engine (std::mt19937_64)
  * 
  * Returns:
  *      std::vector<complex128>
- *          Probabilities of the statevector from the trajectory evolution
+ *          2^num_qubits entries; the real part of entry i is the probability |psi_i|^2 of the final trajectory state, the imaginary part is 0
  */
 std::vector<complex128> single_trajectory(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, const std::size_t num_qubits, cuint seed){
     std::mt19937_64 trajectory_engine(seed);
@@ -104,13 +114,17 @@ std::vector<complex128> single_trajectory(const std::vector<ItemEntry>& instruct
 }
 
 /**
- * Function that performs the Monte-Carlo Wavefunction to approximate the density matrix simulation of a given quantum circuit with a noise instruction
+ * Function that performs the Monte-Carlo Wavefunction method to approximate the density matrix simulation of a given quantum circuit with noise
+ *
+ * Builds the noise plan, chooses the number of threads per trajectory (auto_group_size, fit_group_size) and runs all trajectories with
+ * monte_carlo_wavefunction_grouped (seeds 42 + t for trajectory t).
  * 
  * Inputs:
  *      instruction_list : const std::vector<ItemEntry>&
  *          Reference to the list of instructions required to build and execute the quantum circuit
  *      state : complex128*
- *          Pointer to the statevector
+ *          Output array of 2^num_qubits entries; the trajectory-averaged probability of basis state i is added (+=) to the real part of state[i],
+ *          so the array must be zero on entry
  *      single_qubit_instructions : const std::vector<noise_map>&
  *          Reference to the set of single qubit noise instructions
  *      two_qubit_instructions : const noise_map2q&
@@ -118,7 +132,7 @@ std::vector<complex128> single_trajectory(const std::vector<ItemEntry>& instruct
  *      num_qubits : const std::size_t
  *          Total number of qubits in the system
  *      num_trajectories : const unsigned int
- *          Total number of trajectories to simulate
+ *          Total number of trajectories to simulate (must be > 0)
  *      thread_count : const unsigned int
  *          Total number of threads to distribute computation
  * 
@@ -137,9 +151,12 @@ void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_l
  * 
  * Inputs:
  *      instructions : py::list
- *          List of instructions to build the quantum circuit obtained from python
+ *          List of instruction tuples (gate_name, qubits, parameter) obtained from python; for "unitary" the third entry is the matrix,
+ *          and the qubit list is reversed for the C++ kernels so that the first listed qubit is the most significant bit of the matrix
  *      statevector : py::array_t<complex128>
- *          A numpy array of dtype np.complex128 for inplace modification of the statevector
+ *          Contiguous numpy array of dtype np.complex128 with 2^num_qubits zero entries, modified inplace. Afterwards it holds
+ *          the final statevector (noise-free, return_state = true) or the probabilities in the real parts (noise-free with
+ *          return_state = false, or the trajectory-averaged probabilities when noisy)
  *      single_qubit_noise_instructions : py::dict
  *          Dictionary of single qubit noise instructions obtained from python
  *      two_qubit_noise_instructions : py::dict
@@ -149,11 +166,11 @@ void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_l
  *      noisy : bool
  *          Flag that is used to determine whether to perform a noise-free or noise-aware simulation
  *      num_trajectories : const unsigned int
- *          Total number of trajectories to simulate when performing the noise-aware simulations
+ *          Total number of trajectories to simulate when performing the noise-aware simulations (unused when noise-free)
  *      return_state : bool
- *          Flag used for pure statevector (noise-free) simulations to determine whether to return the state or it's probabilities
+ *          Flag used for pure statevector (noise-free) simulations to determine whether to return the state or its probabilities (ignored when noisy)
  *      thread_count : const unsigned int
- *          Total number of threads to distribute computation
+ *          Total number of threads to distribute computation; capped at omp_get_max_threads() on the noise-free path only
  * 
  * Returns:
  *      None
