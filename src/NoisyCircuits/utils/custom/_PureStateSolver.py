@@ -66,7 +66,7 @@ class PureStateSolver:
             If `return_statevector` is False, the probabilities of all 2^n basis states (float64). If it is True, the full statevector (complex128) and the message "Returning full statevector." is printed. Both are in little-endian order (qubit 0 is the least significant bit of the state index).
         """
         output_vector = np.zeros((1 << self.num_qubits), dtype=np.complex128)
-        simulator.simulate_circuit(self.instruction_list, output_vector, {}, {}, self.num_qubits, False, 1, self.return_statevector, self.num_cores)
+        simulator.simulate_circuit(self.instruction_list, output_vector, {}, {}, self.num_qubits, False, 1, self.return_statevector, self.num_cores, 0)
         if self.return_statevector:
             print("Returning full statevector.")
             return output_vector

@@ -192,7 +192,7 @@ class RemoteExecutor:
             np.ndarray[np.complex128]
                 Final statevector of the trajectory (little-endian); `run` converts it to probabilities.
             """
-            np.random.seed(42 + traj_id)
+            np.random.seed(42 + seed_offset + traj_id)
             init_state = np.zeros(2**self.num_qubits, dtype=np.complex128)
             init_state[0] = 1.0 + 0.0j
             for gate_name, qubit_index, parameters in self.instruction_list:
