@@ -135,15 +135,17 @@ std::vector<complex128> single_trajectory(const std::vector<ItemEntry>& instruct
  *          Total number of trajectories to simulate (must be > 0)
  *      thread_count : const unsigned int
  *          Total number of threads to distribute computation
+ *      seed_offset : const unsigned int
+ *          Added offset to each trajectory's seed value
  * 
  * Returns:
  *      None
  */
-void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_list, complex128* __restrict__ state, const std::vector<noise_map>& single_qubit_instructions, const noise_map2q& two_qubit_instructions, const std::size_t num_qubits, cuint num_trajectories, cuint thread_count){
+void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_list, complex128* __restrict__ state, const std::vector<noise_map>& single_qubit_instructions, const noise_map2q& two_qubit_instructions, const std::size_t num_qubits, cuint num_trajectories, cuint thread_count, cuint seed_offset){
     NoisePlan plan;
     build_noise_plan(instruction_list, single_qubit_instructions, two_qubit_instructions, plan);
-    const unsigned group_size = fit_group_size(auto_group_size(num_qubits, thread_count), thread_count, num_trajectories);
-    monte_carlo_wavefunction_grouped(instruction_list, plan.gate_functions, plan.noise_instructions, state, num_qubits, num_trajectories, thread_count, group_size);
+    cuint group_size = fit_group_size(auto_group_size(num_qubits, thread_count), thread_count, num_trajectories);
+    monte_carlo_wavefunction_grouped(instruction_list, plan.gate_functions, plan.noise_instructions, state, num_qubits, num_trajectories, thread_count, group_size, seed_offset);
 }
 
 /**
@@ -171,11 +173,13 @@ void monte_carlo_wavefunction_solver(const std::vector<ItemEntry>& instruction_l
  *          Flag used for pure statevector (noise-free) simulations to determine whether to return the state or its probabilities (ignored when noisy)
  *      thread_count : const unsigned int
  *          Total number of threads to distribute computation; capped at omp_get_max_threads() on the noise-free path only
+ *      seed_offset : const unsigned int
+ *          For noisy simulations only, additional offset value to each seed to use base_seed + offset + t
  * 
  * Returns:
  *      None
  */
-void simulate_circuit(py::list instructions, py::array_t<complex128> statevector, py::dict single_qubit_noise_instructions, py::dict two_qubit_noise_instructions, std::size_t num_qubits, bool noisy, cuint num_trajectories, bool return_state, cuint thread_count){
+void simulate_circuit(py::list instructions, py::array_t<complex128> statevector, py::dict single_qubit_noise_instructions, py::dict two_qubit_noise_instructions, std::size_t num_qubits, bool noisy, cuint num_trajectories, bool return_state, cuint thread_count, cuint seed_offset){
     std::vector<ItemEntry> instruction_list;
     instruction_list.reserve(py::len(instructions));
     for (auto item : instructions){
@@ -212,7 +216,7 @@ void simulate_circuit(py::list instructions, py::array_t<complex128> statevector
     if (noisy){
         std::vector<noise_map> single_qubit_instructions = parse_single_qubit_noise(single_qubit_noise_instructions);
         noise_map2q two_qubit_instructions = parse_two_qubit_noise(two_qubit_noise_instructions);
-        monte_carlo_wavefunction_solver(instruction_list, state, single_qubit_instructions, two_qubit_instructions, num_qubits, num_trajectories, thread_count);
+        monte_carlo_wavefunction_solver(instruction_list, state, single_qubit_instructions, two_qubit_instructions, num_qubits, num_trajectories, thread_count, seed_offset);
     }
     else {
         unsigned short max_usable_threads = std::min<unsigned short>(thread_count, static_cast<unsigned short>(omp_get_max_threads()));
@@ -225,5 +229,5 @@ void simulate_circuit(py::list instructions, py::array_t<complex128> statevector
  */
 PYBIND11_MODULE(simulator, m){
     m.doc() = "Module for simulating quantum circuits with noise using the Monte Carlo Wavefunction method.";
-    m.def("simulate_circuit", &simulate_circuit, "Simulates a quantum circuit with and without noise.", py::arg("instructions"), py::arg("statevector"), py::arg("single_qubit_noise_instructions"), py::arg("two_qubit_noise_instructions"), py::arg("num_qubits"), py::arg("noisy"), py::arg("num_trajectories"), py::arg("return_state"), py::arg("thread_count"));
+    m.def("simulate_circuit", &simulate_circuit, "Simulates a quantum circuit with and without noise.", py::arg("instructions"), py::arg("statevector"), py::arg("single_qubit_noise_instructions"), py::arg("two_qubit_noise_instructions"), py::arg("num_qubits"), py::arg("noisy"), py::arg("num_trajectories"), py::arg("return_state"), py::arg("thread_count"), py::arg("seed_offset"));
 }

@@ -45,7 +45,8 @@ class RemoteExecutor:
 
     def run(self,
             num_trajectories:int,
-            instruction_list:list[list[str, list[int], float]]
+            instruction_list:list[list[str, list[int], float]],
+            seed_offset:int=0
             )->np.ndarray[np.float64]:
         """
         Method that calls the C++ simulation backend (``simulator.simulate_circuit``) to run all trajectories.
@@ -56,6 +57,8 @@ class RemoteExecutor:
             Total number of trajectories to simulate.
         instruction_list : list[list[str, list[int], float]]
             List of instructions ``[gate_name, qubits, parameter]`` to build the quantum circuit; single qubit gates repeat the qubit (``["rx", [0, 0], 3.14159]``) and gates without a parameter use 0 (``["cz", [0, 1], 0]``).
+        seed_offset : int
+            Offset value added to each seed such that a trajectories used seed is base_seed + offset + t (Defaults to 0)
 
         Returns
         -------
@@ -63,5 +66,5 @@ class RemoteExecutor:
             Probabilities of all 2^n basis states averaged over all trajectories, in little-endian order (qubit 0 is the least significant bit of the state index).
         """
         output_array = np.zeros(1 << self.num_qubits, dtype=np.complex128)
-        simulator.simulate_circuit(instruction_list, output_array, self.single_qubit_noise, self.two_qubit_noise, self.num_qubits, True, num_trajectories, False, self.num_cores)
+        simulator.simulate_circuit(instruction_list, output_array, self.single_qubit_noise, self.two_qubit_noise, self.num_qubits, True, num_trajectories, False, self.num_cores, seed_offset)
         return output_array.astype(np.float64)

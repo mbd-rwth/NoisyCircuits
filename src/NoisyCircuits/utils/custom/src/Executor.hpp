@@ -69,10 +69,10 @@ std::vector<double> run_trajectories_in_rank(std::list<ItemEntry>& instruction_l
     build_noise_plan(instructions, single_qubit_instructions, two_qubit_instructions, plan);
     const int p = total_trajectories / size;
     const int q = total_trajectories % size;
-    const unsigned offset = static_cast<unsigned>(rank * p + std::min(rank, q));
-    const unsigned thread_count = std::max(1u, static_cast<unsigned>(num_threads));
-    const unsigned trajectories = static_cast<unsigned>(std::max(trajectories_on_rank, 0));
-    const unsigned group_size = fit_group_size(auto_group_size(num_qubits, thread_count), thread_count, trajectories);
+    cuint offset = static_cast<unsigned>(rank * p + std::min(rank, q));
+    cuint thread_count = std::max(1u, static_cast<unsigned>(num_threads));
+    cuint trajectories = static_cast<unsigned>(std::max(trajectories_on_rank, 0));
+    cuint group_size = fit_group_size(auto_group_size(num_qubits, thread_count), thread_count, trajectories);
     std::vector<double> local_sum(std::size_t{1} << num_qubits, 0.0);
     double* out = local_sum.data();
     run_grouped_trajectories(instructions, plan.gate_functions, plan.noise_instructions, num_qubits, trajectories, offset, thread_count, group_size, [out](const std::size_t i, const double sum){

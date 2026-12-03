@@ -517,7 +517,8 @@ class QuantumCircuit:
     def execute(self,
                 qubits:list[int]=None,
                 num_trajectories:int=100,
-                num_cores:int=-1
+                num_cores:int=-1,
+                seed_offset:int=0
                 )->np.ndarray[np.float64]:
         """
         Executes the quantum circuit simulation using the Monte-Carlo Wavefunction method.
@@ -530,6 +531,8 @@ class QuantumCircuit:
             The total number of trajectories to run (at most 65535). Defaults to 100.
         num_cores : int, optional
             The number of CPU cores to use for parallel execution. If -1 or larger than the number of CPU cores (os.cpu_count()), half of all CPU cores is used. Defaults to -1.
+        seed_offset : int
+            Offset value added to each seed such that a trajectories used seed is base_seed + offset + t (Defaults to 0)
         
         Returns
         --------
@@ -542,12 +545,14 @@ class QuantumCircuit:
             - Raised when qubits is not a list of integers.
             - Raised when num_trajectories is not an integer.
             - Raised when num_cores is not an integer.
+            - Raised when seed_offset is not an integer.
         ValueError
             - Raised when qubits contains invalid qubit indices.
             - Raised when there are no instructions in the circuit to execute.
             - Raised when num_trajectories is not a positive integer.
             - Raised when num_trajectories exceeds 65535.
             - Raised when num_cores is not a positive integer or -1.
+            - Raised when seed_offset is lesser than 0 or exceeds 65535.
 
         Notes
         -----
@@ -574,6 +579,10 @@ class QuantumCircuit:
             num_cores = os.cpu_count() // 2
         if num_trajectories > (1 << 16) - 1:
             raise ValueError("Got a higher number of trajectories than feasible. Maximum number of allowed trajectories: {}".format(((1 << 16) - 1)))
+        if not isinstance(seed_offset, int):
+            raise TypeError("seed_offset must be an integer")
+        if seed_offset < 0 or seed_offset > (1 << 16) - 1:
+            raise ValueError("seed_offset is {}, expected a value between 0 and {}".format(seed_offset, (1 << 16) - 1))
         if self.sim_backend == "custom":
             solver = self.solver.RemoteExecutor(
                 num_qubits = self.num_qubits,
@@ -583,7 +592,8 @@ class QuantumCircuit:
             )
             probs = solver.run(
                 num_trajectories = num_trajectories,
-                instruction_list = self.instruction_list
+                instruction_list = self.instruction_list,
+                seed_offset = seed_offset
             )
         else:
             if not self._ray_initialized:
@@ -592,7 +602,7 @@ class QuantumCircuit:
                 self.workers[i].reset.remote() for i in range(num_cores)
             ]
             futures = [
-                self.workers[traj_id % num_cores].run.remote(traj_id, self.instruction_list) for traj_id in range(num_trajectories)
+                self.workers[traj_id % num_cores].run.remote(traj_id, self.instruction_list, seed_offset) for traj_id in range(num_trajectories)
             ]
             prob_chunks = [
                 ray.get(self.workers[i].get.remote()) for i in range(num_cores)

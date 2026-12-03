@@ -45,7 +45,7 @@ struct GroupBarrier{
         if (size == 1){
             return;
         }
-        const unsigned gen = generate.load(std::memory_order_acquire);
+        cuint gen = generate.load(std::memory_order_acquire);
         if (counter.fetch_add(1, std::memory_order_acq_rel) + 1 == size){
             counter.store(0, std::memory_order_relaxed);
             generate.fetch_add(1, std::memory_order_release);
@@ -398,7 +398,7 @@ static inline unsigned read_count_from_list(const char* path){
  *          or D if no divisor is large enough. 1 if the L3 size or its CPU list cannot be read, and always on other systems.
  *          The result is not adapted to thread_count or the number of trajectories; fit_group_size does that.
  */
-static inline unsigned auto_group_size(const std::size_t num_qubits, const unsigned thread_count){
+static inline unsigned auto_group_size(const std::size_t num_qubits, cuint thread_count){
 #if !defined(__linux__)
     // Cache and NUMA detection below uses glibc sysconf and Linux sysfs. Elsewhere (macOS, Windows): one thread per trajectory.
     (void)num_qubits;
@@ -406,7 +406,7 @@ static inline unsigned auto_group_size(const std::size_t num_qubits, const unsig
     return 1;
 #else
     const long l3_bytes = sysconf(_SC_LEVEL3_CACHE_SIZE);
-    const unsigned l3_cpus = read_count_from_list("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list");
+    cuint l3_cpus = read_count_from_list("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list");
     unsigned domain_cores = read_count_from_list("/sys/devices/system/node/node0/cpulist");
     if (l3_bytes <= 0 || l3_cpus == 0){
         return 1;
@@ -416,7 +416,7 @@ static inline unsigned auto_group_size(const std::size_t num_qubits, const unsig
     }
     const double per_core_l3 = static_cast<double>(l3_bytes) / l3_cpus;
     const double working_set = 24.0 * static_cast<double>(std::size_t{1} << num_qubits);
-    const unsigned needed = static_cast<unsigned>(std::ceil(working_set / per_core_l3));
+    cuint needed = static_cast<unsigned>(std::ceil(working_set / per_core_l3));
     for (unsigned gs = std::max(1u, needed); gs <= domain_cores; ++gs){
         if (domain_cores % gs == 0){
             return gs;
@@ -563,9 +563,9 @@ static inline void build_noise_plan(const std::vector<ItemEntry>& instruction_li
  *      unsigned
  *          Group size so that the number of groups does not exceed the number of trajectories (a divisor of thread_count when raised)
  */
-static inline unsigned fit_group_size(unsigned group_size, const unsigned thread_count, const unsigned num_trajectories){
+static inline unsigned fit_group_size(unsigned group_size, cuint thread_count, cuint num_trajectories){
     group_size = std::max(1u, std::min(group_size, thread_count));
-    const unsigned trajectories = std::max(1u, num_trajectories);
+    cuint trajectories = std::max(1u, num_trajectories);
     if (thread_count / group_size <= trajectories){
         return group_size;
     }
@@ -611,10 +611,10 @@ static inline unsigned fit_group_size(unsigned group_size, const unsigned thread
  *      None
  */
 template<typename Sink>
-static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned seed_offset, const unsigned thread_count, unsigned group_size, Sink sink){
+static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, const std::size_t num_qubits, cuint num_trajectories, cuint seed_offset, cuint thread_count, unsigned group_size, Sink sink){
     const std::size_t dim = std::size_t{1} << num_qubits;
     group_size = std::max(1u, std::min(group_size, thread_count));
-    const unsigned num_groups = thread_count / group_size;
+    cuint num_groups = thread_count / group_size;
     std::unique_ptr<GroupBarrier[]> barriers(new GroupBarrier[num_groups]);
     for (unsigned g = 0; g < num_groups; ++g){
         barriers[g].size = group_size;
@@ -626,9 +626,9 @@ static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_l
     std::vector<std::vector<double>> accumulators(num_groups);
     #pragma omp parallel num_threads(thread_count)
     {
-        const unsigned tid = omp_get_thread_num();
-        const unsigned g = tid / group_size;
-        const unsigned r = tid % group_size;
+        cuint tid = omp_get_thread_num();
+        cuint g = tid / group_size;
+        cuint r = tid % group_size;
         if (g < num_groups){
             GroupBarrier& barrier = barriers[g];
             if (r == 0){
@@ -720,13 +720,15 @@ static void run_grouped_trajectories(const std::vector<ItemEntry>& instruction_l
  *          Total number of threads
  *      group_size : const unsigned
  *          Threads per trajectory (see fit_group_size)
+ *      seed_offset : const unsigned int
+ *          Added offset to seed of every trajectory
  *
  * Returns:
  *      None
  */
-static inline void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, complex128* __restrict__ state, const std::size_t num_qubits, const unsigned num_trajectories, const unsigned thread_count, const unsigned group_size){
+static inline void monte_carlo_wavefunction_grouped(const std::vector<ItemEntry>& instruction_list, const std::vector<GateFunction>& gate_functions, const std::vector<NoiseInstruction>& noise_instructions, complex128* __restrict__ state, const std::size_t num_qubits, cuint num_trajectories, cuint thread_count, cuint group_size, cuint seed_offset){
     const double averaging_factor = 1.0 / static_cast<double>(num_trajectories);
-    run_grouped_trajectories(instruction_list, gate_functions, noise_instructions, num_qubits, num_trajectories, 0u, thread_count, group_size, [state, averaging_factor](const std::size_t i, const double sum){
+    run_grouped_trajectories(instruction_list, gate_functions, noise_instructions, num_qubits, num_trajectories, seed_offset, thread_count, group_size, [state, averaging_factor](const std::size_t i, const double sum){
         state[i] += complex128(sum * averaging_factor, 0.0);
     });
 }

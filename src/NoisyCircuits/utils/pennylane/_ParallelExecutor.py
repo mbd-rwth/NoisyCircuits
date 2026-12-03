@@ -253,7 +253,8 @@ class RemoteExecutor:
 
     def run(self,
             traj_id: int,
-            instruction_list: list[tuple[str, list[int], float]]
+            instruction_list: list[tuple[str, list[int], float]],
+            seed_offset : int = 0
             )->None:
         """
         Runs one MCWF trajectory and adds its probabilities to the accumulated sum of this actor.
@@ -266,6 +267,8 @@ class RemoteExecutor:
             The trajectory id for which the simulation is run. The NumPy random generator is seeded with ``42 + traj_id``.
         instruction_list : list[tuple[str, list[int], float]]
             List of instructions ``[gate_name, qubits, parameter]`` to build the quantum circuit; single qubit gates repeat the qubit (``["rx", [0, 0], 3.14159]``) and gates without a parameter use 0 (``["cz", [0, 1], 0]``).
+        seed_offset : int
+            Offset value added to each seed such that a trajectories used seed is base_seed + offset + t (Defaults to 0)
         """
         self.instruction_list = instruction_list
 
@@ -283,7 +286,7 @@ class RemoteExecutor:
             np.ndarray[np.float64]
                 Probabilities of all 2^n basis states after executing the trajectory, in big-endian order.
             """
-            np.random.seed(42 + traj_id)
+            np.random.seed(42 + seed_offset + traj_id)
             state = np.zeros(2**self.num_qubits, dtype=np.complex128)
             state[0] = 1.0
             for instruction in self.instruction_list:
